@@ -118,25 +118,36 @@ class PaymentService
         });
     }
 
-    public function refundTransaction(Transaction $transaction, ?float $amount = null, ?string $reason = null): Transaction
-    {
-        return DB::transaction(function () use ($transaction, $amount, $reason) {
-            $refundAmount = $amount ?? $transaction->amount;
 
-            if ($refundAmount > $transaction->amount) {
-                throw new \InvalidArgumentException('Refund amount cannot exceed transaction amount');
-            }
+    public function refundTransaction(
+        Transaction $transaction,
+        ?float $amount = null,
+        ?string $reason = null
+    ): Transaction {
+        $currentTransaction = Transaction::query()
+            ->findOrFail($transaction->getKey());
 
-            $transaction->update([
-                'status' => TransactionStatus::REFUNDED,
-                'notes' => $reason ? "Refunded: {$reason}" : 'Refunded',
-            ]);
+        $refundAmount = $amount ?? (float) $currentTransaction->amount;
 
-            $transaction->order->update(['payment_status' => 'refunded']);
+        if (! is_finite($refundAmount) || $refundAmount <= 0) {
+            throw new \InvalidArgumentException(
+                'Refund amount must be positive'
+            );
+        }
 
-            return $transaction;
-        });
+        if ($refundAmount > (float) $currentTransaction->amount) {
+            throw new \InvalidArgumentException(
+                'Refund amount cannot exceed transaction amount'
+            );
+        }
+
+        // No payment gateway has a verified refund flow here yet.
+        // Never simulate a real refund by changing database statuses.
+        throw new \App\Services\Payment\Exceptions\PaymentException(
+            'Refund requires verified provider confirmation'
+        );
     }
+
 
     public function getCustomerTransactions(Customer $customer, array $filters = []): \Illuminate\Database\Eloquent\Collection
     {

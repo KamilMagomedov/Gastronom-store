@@ -146,19 +146,32 @@ class PaymentServiceTest extends TestCase
             'amount' => 1000.00,
         ]);
 
-        $result = $this->paymentService->refundTransaction(
-            $transaction,
-            500.00,
-            'Partial refund'
+        $exception = null;
+
+        try {
+            $this->paymentService->refundTransaction(
+                $transaction,
+                500.00,
+                'Partial refund'
+            );
+        } catch (\App\Services\Payment\Exceptions\PaymentException $e) {
+            $exception = $e;
+        }
+
+        $this->assertInstanceOf(
+            \App\Services\Payment\Exceptions\PaymentException::class,
+            $exception
         );
 
-        $this->assertEquals(TransactionStatus::REFUNDED, $result->status);
-        $this->assertStringContainsString('Partial refund', $result->notes);
+        $this->assertSame(
+            TransactionStatus::COMPLETED,
+            $transaction->fresh()->status
+        );
 
-        $this->assertDatabaseHas('orders', [
-            'id' => $order->id,
-            'payment_status' => 'refunded',
-        ]);
+        $this->assertSame(
+            'paid',
+            $order->fresh()->payment_status
+        );
     }
 
     public function test_refund_exceeds_amount_throws(): void
@@ -354,5 +367,136 @@ class PaymentServiceTest extends TestCase
             'pending',
             $order->fresh()->payment_status
         );
+    }
+
+    public function test_tinkoff_refund_cannot_be_marked_refunded_without_bank_confirmation(): void
+    {
+        $customer = \App\Models\Customer::factory()->create();
+
+        $order = \App\Models\Order::factory()->create([
+            'customer_id' => $customer->id,
+            'payment_status' => 'paid',
+        ]);
+
+        $transaction = \App\Models\Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'gateway' => 'tinkoff',
+            'gateway_transaction_id' => '123456',
+            'amount' => '1000.00',
+            'status' => \App\Enums\TransactionStatus::COMPLETED,
+        ]);
+
+        $exception = null;
+
+        try {
+            app(\App\Services\PaymentService::class)
+                ->refundTransaction(
+                    $transaction,
+                    null,
+                    'Customer requested refund'
+                );
+        } catch (\App\Services\Payment\Exceptions\PaymentException $e) {
+            $exception = $e;
+        }
+
+        // No confirmed bank refund means no local refund.
+        $this->assertSame(
+            \App\Enums\TransactionStatus::COMPLETED,
+            $transaction->fresh()->status
+        );
+
+        $this->assertSame(
+            'paid',
+            $order->fresh()->payment_status
+        );
+
+        $this->assertInstanceOf(
+            \App\Services\Payment\Exceptions\PaymentException::class,
+            $exception
+        );
+    }
+
+    public function test_other_gateway_refund_requires_provider_confirmation(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'payment_status' => 'paid',
+        ]);
+
+        $transaction = Transaction::factory()->completed()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'gateway' => 'stripe',
+            'amount' => '1000.00',
+        ]);
+
+        try {
+            $this->paymentService->refundTransaction(
+                $transaction,
+                500.00
+            );
+
+            $this->fail('Refund must be blocked');
+        } catch (\App\Services\Payment\Exceptions\PaymentException $e) {
+            $this->assertSame(
+                'Refund requires verified provider confirmation',
+                $e->getMessage()
+            );
+        }
+
+        $this->assertSame(
+            TransactionStatus::COMPLETED,
+            $transaction->fresh()->status
+        );
+
+        $this->assertSame(
+            'paid',
+            $order->fresh()->payment_status
+        );
+    }
+
+    public function test_refund_rejects_zero_and_negative_amounts(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'payment_status' => 'paid',
+        ]);
+
+        $transaction = Transaction::factory()->completed()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'amount' => '1000.00',
+        ]);
+
+        foreach ([0.00, -100.00] as $amount) {
+            try {
+                $this->paymentService->refundTransaction(
+                    $transaction,
+                    $amount
+                );
+
+                $this->fail('Invalid refund amount was accepted');
+            } catch (\InvalidArgumentException $e) {
+                $this->assertSame(
+                    'Refund amount must be positive',
+                    $e->getMessage()
+                );
+            }
+
+            $this->assertSame(
+                TransactionStatus::COMPLETED,
+                $transaction->fresh()->status
+            );
+
+            $this->assertSame(
+                'paid',
+                $order->fresh()->payment_status
+            );
+        }
     }
 }
