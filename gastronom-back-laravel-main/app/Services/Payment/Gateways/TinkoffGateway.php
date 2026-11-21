@@ -17,21 +17,28 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
 {
     protected string $gatewayName = 'tinkoff';
 
-    protected string $apiUrl = 'https://securepay.tinkoff.ru/v2';
+    protected string $apiUrl = '';
 
     public function __construct(array $config = [])
     {
         parent::__construct($config);
 
-        if (! empty($config['api_url'])) {
-            $this->apiUrl = rtrim($config['api_url'], '/');
-        }
+        $this->apiUrl = rtrim(
+            trim((string) ($config['api_url'] ?? '')),
+            '/'
+        );
     }
 
     public function isAvailable(): bool
     {
+        $allowedUrls = [
+            'https://rest-api-test.tinkoff.ru/v2',
+            'https://securepay.tinkoff.ru/v2',
+        ];
+
         return ! empty($this->config['terminal_key'])
-            && ! empty($this->config['secret_key']);
+            && ! empty($this->config['secret_key'])
+            && in_array($this->apiUrl, $allowedUrls, true);
     }
 
     public function getGatewayName(): string
@@ -82,6 +89,12 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
 
     public function createPayment(Order $order): array
     {
+        if (! $this->isAvailable()) {
+            throw new PaymentException(
+                'Tinkoff payment gateway is not configured'
+            );
+        }
+
         $reservation = DB::transaction(function () use ($order): array {
             $lockedOrder = Order::query()
                 ->whereKey($order->id)

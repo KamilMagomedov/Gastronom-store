@@ -16,6 +16,13 @@ class TinkoffGatewayTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Http::preventStrayRequests();
+    }
+
     public function test_create_payment_reuses_transaction_created_by_concurrent_webhook(): void
     {
         $customer = Customer::factory()->create();
@@ -26,6 +33,7 @@ class TinkoffGatewayTest extends TestCase
         ]);
 
         $config = [
+            'api_url' => 'https://securepay.tinkoff.ru/v2',
             'terminal_key' => 'tink_test_terminal',
             'secret_key' => 'tink_test_secret',
         ];
@@ -152,6 +160,7 @@ class TinkoffGatewayTest extends TestCase
         ]);
 
         $config = [
+            'api_url' => 'https://securepay.tinkoff.ru/v2',
             'terminal_key' => 'tink_test_terminal',
             'secret_key' => 'tink_test_secret',
         ];
@@ -230,6 +239,7 @@ class TinkoffGatewayTest extends TestCase
         ]);
 
         $config = [
+            'api_url' => 'https://securepay.tinkoff.ru/v2',
             'terminal_key' => 'tink_test_terminal',
             'secret_key' => 'tink_test_secret',
         ];
@@ -295,6 +305,7 @@ class TinkoffGatewayTest extends TestCase
         ]);
 
         $gateway = new TinkoffGateway([
+            'api_url' => 'https://securepay.tinkoff.ru/v2',
             'terminal_key' => 'tink_test_terminal',
             'secret_key' => 'tink_test_secret',
         ]);
@@ -378,6 +389,7 @@ class TinkoffGatewayTest extends TestCase
         ]);
 
         $config = [
+            'api_url' => 'https://securepay.tinkoff.ru/v2',
             'terminal_key' => 'tink_test_terminal',
             'secret_key' => 'tink_test_secret',
         ];
@@ -660,6 +672,7 @@ class TinkoffGatewayTest extends TestCase
         ]);
 
         $config = [
+            'api_url' => 'https://securepay.tinkoff.ru/v2',
             'terminal_key' => 'tink_test_terminal',
             'secret_key' => 'tink_test_secret',
         ];
@@ -743,6 +756,7 @@ class TinkoffGatewayTest extends TestCase
     public function test_check_order_status_rejects_provider_error(): void
     {
         $gateway = new TinkoffGateway([
+            'api_url' => 'https://securepay.tinkoff.ru/v2',
             'terminal_key' => 'tink_test_terminal',
             'secret_key' => 'tink_test_secret',
         ]);
@@ -782,5 +796,18 @@ class TinkoffGatewayTest extends TestCase
         );
 
         $gateway->checkOrderStatus('test-order-id');
+    }
+
+    public function test_gateway_requires_explicit_api_url(): void
+    {
+        $gateway = new TinkoffGateway([
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        $this->assertFalse(
+            $gateway->isAvailable(),
+            'Gateway must not be available without an explicit API URL'
+        );
     }
 }
