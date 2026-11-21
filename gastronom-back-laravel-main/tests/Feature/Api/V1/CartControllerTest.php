@@ -168,6 +168,8 @@ class CartControllerTest extends TestCase
         $category = Category::factory()->create();
         $product = Product::factory()->create([
             'category_id' => $category->id,
+            'stock_quantity' => 200,
+            'in_stock' => true,
         ]);
 
         $response = $this->postJson($this->storeRoute, [
