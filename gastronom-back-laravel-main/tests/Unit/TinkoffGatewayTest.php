@@ -810,4 +810,55 @@ class TinkoffGatewayTest extends TestCase
             'Gateway must not be available without an explicit API URL'
         );
     }
+
+    public function test_gateway_rejects_unapproved_api_url(): void
+    {
+        $gateway = new TinkoffGateway([
+            'api_url' => 'https://example.com/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        $this->assertFalse($gateway->isAvailable());
+    }
+
+    public function test_invalid_api_url_does_not_send_request_or_create_transaction(): void
+    {
+        Http::fake();
+
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'payment_status' => 'pending',
+        ]);
+
+        $gateway = new TinkoffGateway([
+            'api_url' => 'https://example.com/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        try {
+            $gateway->createPayment($order);
+
+            $this->fail(
+                'Expected payment creation to reject invalid API URL'
+            );
+        } catch (\App\Services\Payment\Exceptions\PaymentException $exception) {
+            $this->assertSame(
+                'Tinkoff payment gateway is not configured',
+                $exception->getMessage()
+            );
+        }
+
+        Http::assertNothingSent();
+
+        $this->assertSame(
+            0,
+            Transaction::query()
+                ->where('order_id', $order->id)
+                ->count()
+        );
+    }
 }
