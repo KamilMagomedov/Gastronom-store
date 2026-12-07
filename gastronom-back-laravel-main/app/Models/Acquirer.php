@@ -13,6 +13,10 @@ class Acquirer extends Model
     /** @use HasFactory<\Database\Factories\AcquirerFactory> */
     use HasFactory;
 
+    protected $hidden = [
+        'config',
+    ];
+
     protected $fillable = [
         'name',
         'code',
