@@ -52,10 +52,20 @@ class Acquirer extends Model
         $className = $this->resolveGatewayClass();
 
         if (! class_exists($className)) {
-            throw new PaymentException("Gateway class '{$className}' not found for acquirer '{$this->code}'");
+            throw new PaymentException(
+                "Gateway class '{$className}' not found for acquirer '{$this->code}'"
+            );
         }
 
-        return App::make($className, ['config' => $this->config ?? []]);
+        // T-Bank credentials must come from server configuration only.
+        // Never fall back to legacy database credentials.
+        $config = $this->code === 'tinkoff'
+            ? config('services.tinkoff', [])
+            : ($this->config ?? []);
+
+        return App::make($className, [
+            'config' => $config,
+        ]);
     }
 
     private function resolveGatewayClass(): string

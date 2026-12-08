@@ -23,4 +23,11 @@ return [
         ],
     ],
 
+    'tinkoff' => [
+        'api_url' => env('TINKOFF_API_URL'),
+        'terminal_key' => env('TINKOFF_TERMINAL_KEY'),
+        'secret_key' => env('TINKOFF_SECRET_KEY'),
+        'api_token' => env('TINKOFF_API_TOKEN'),
+    ],
+
 ];

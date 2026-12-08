@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api\V1;
 
+use App\Models\Acquirer;
 use App\Models\Cart;
 use App\Models\CartItem;
 use App\Models\Customer;
@@ -21,6 +22,17 @@ use Tests\TestCase;
 class PaymentControllerTest extends TestCase
 {
     use RefreshDatabase;
+
+    private function configureTinkoffForTest(Acquirer $acquirer): void
+    {
+        $config = $acquirer->config ?? [];
+
+        config()->set('services.tinkoff', [
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => $config['terminal_key'] ?? null,
+            'secret_key' => $config['secret_key'] ?? null,
+        ]);
+    }
 
     public function test_initiate_requires_authentication(): void
     {
@@ -89,6 +101,8 @@ class PaymentControllerTest extends TestCase
 
         $product = Product::factory()->create([
             'price' => 50.00,
+            'stock_quantity' => 10,
+            'in_stock' => true,
         ]);
 
         CartItem::factory()->create([
@@ -275,6 +289,8 @@ class PaymentControllerTest extends TestCase
 
         $acquirer = $paymentMethod->acquirer()->firstOrFail();
 
+        $this->configureTinkoffForTest($acquirer);
+
         $paymentId = '900000'.$order->id;
 
         $payload = [
@@ -446,6 +462,8 @@ class PaymentControllerTest extends TestCase
 
         $acquirer = $paymentMethod->acquirer()->firstOrFail();
 
+        $this->configureTinkoffForTest($acquirer);
+
         $paymentId = 'duplicate-'.$order->id;
 
         $payload = [
@@ -541,6 +559,8 @@ class PaymentControllerTest extends TestCase
 
         $acquirer = $paymentMethod->acquirer()->firstOrFail();
 
+        $this->configureTinkoffForTest($acquirer);
+
         $paymentId = 'terminal-state-'.$order->id;
 
         $confirmedPayload = [
@@ -620,6 +640,8 @@ class PaymentControllerTest extends TestCase
         $customer = Customer::factory()->create();
         $paymentMethod = PaymentMethod::factory()->sbp()->create();
         $acquirer = $paymentMethod->acquirer()->firstOrFail();
+
+        $this->configureTinkoffForTest($acquirer);
 
         $signPayload = function (array $payload) use ($acquirer): array {
             $tokenData = $payload;
@@ -720,6 +742,8 @@ class PaymentControllerTest extends TestCase
         ]);
 
         $acquirer = $paymentMethod->acquirer()->firstOrFail();
+
+        $this->configureTinkoffForTest($acquirer);
 
         $paymentId = 'concurrent-'.$order->id;
 
@@ -1173,6 +1197,8 @@ class PaymentControllerTest extends TestCase
         ]);
 
         $acquirer = $paymentMethod->acquirer()->firstOrFail();
+
+        $this->configureTinkoffForTest($acquirer);
 
         $paymentId = 'late-confirmed-'.$order->id;
 
