@@ -7,6 +7,7 @@ use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
 use App\Enums\TransactionStatus;
 use App\Exceptions\InsufficientStockException;
+use App\Models\Acquirer;
 use App\Models\Cart;
 use App\Models\CartItem;
 use App\Models\Customer;
@@ -1117,5 +1118,85 @@ class OrderControllerTest extends TestCase
             $product->in_stock,
             'Product must be marked out of stock when the last unit is sold.'
         );
+    }
+
+    public function test_store_rejects_unavailable_online_payment_without_changing_stock(): void
+    {
+        config()->set('services.tinkoff', [
+            'api_url' => null,
+            'terminal_key' => null,
+            'secret_key' => null,
+        ]);
+
+        $customer = Customer::factory()->create();
+        Sanctum::actingAs($customer, guard: 'customers');
+
+        $deliveryMethod = DeliveryMethod::factory()->create();
+
+        $acquirer = Acquirer::factory()->create([
+            'code' => 'tinkoff',
+            'config' => [],
+            'is_active' => false,
+        ]);
+
+        $paymentMethod = PaymentMethod::factory()->online()->create([
+            'name' => 'Банковская карта',
+            'acquirer_id' => $acquirer->id,
+            'is_active' => true,
+        ]);
+
+        $product = Product::factory()->create([
+            'price' => 50.00,
+            'stock_quantity' => 10,
+            'in_stock' => true,
+        ]);
+
+        $cart = Cart::factory()->create([
+            'customer_id' => $customer->id,
+        ]);
+
+        $cartItem = CartItem::factory()->create([
+            'cart_id' => $cart->id,
+            'product_id' => $product->id,
+            'quantity' => 2,
+            'price' => 50.00,
+            'total' => 100.00,
+        ]);
+
+        $ordersBefore = Order::count();
+
+        $response = $this->postJson($this->storeRoute, [
+            'delivery_method' => $deliveryMethod->id,
+            'payment_method' => $paymentMethod->id,
+            'delivery_phone' => '+1234567890',
+            'delivery_street' => 'Test Street',
+            'delivery_city' => 'Test City',
+            'delivery_apartment' => '123',
+            'delivery_postal_code' => '12345',
+            'delivery_latitude' => '40.71280000',
+            'delivery_longitude' => '-74.00600000',
+            'delivery_building' => 'A',
+            'delivery_entrance' => '5',
+            'delivery_floor' => '3',
+        ]);
+
+        // Unavailable payment methods must be rejected.
+        $response->assertStatus(422);
+
+        // No order should be created.
+        $this->assertSame($ordersBefore, Order::count());
+
+        // Product stock must remain unchanged.
+        $this->assertSame(
+            10,
+            (int) $product->fresh()->stock_quantity
+        );
+
+        // Customer's cart must remain intact.
+        $this->assertDatabaseHas('cart_items', [
+            'id' => $cartItem->id,
+            'cart_id' => $cart->id,
+            'quantity' => 2,
+        ]);
     }
 }

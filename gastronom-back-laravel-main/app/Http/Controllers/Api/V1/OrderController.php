@@ -7,6 +7,7 @@ use App\Exceptions\EmptyCartException;
 use App\Exceptions\InsufficientStockException;
 use App\Exceptions\InvalidOrderStatusException;
 use App\Exceptions\PriceChangedException;
+use App\Exceptions\UnavailablePaymentMethodException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\OrderCancelRequest;
 use App\Http\Requests\Api\OrderRequest;
@@ -90,6 +91,11 @@ class OrderController extends Controller
                 data: [
                     'price_changed_items' => $e->getItems(),
                 ],
+                statusCode: Response::HTTP_UNPROCESSABLE_ENTITY
+            );
+        } catch (UnavailablePaymentMethodException $e) {
+            return ApiResponse::laravelError(
+                message: $e->getMessage(),
                 statusCode: Response::HTTP_UNPROCESSABLE_ENTITY
             );
         } catch (\Throwable $e) {

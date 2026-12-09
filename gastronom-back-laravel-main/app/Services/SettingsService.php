@@ -6,12 +6,13 @@ use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
 use App\Models\PaymentMethod;
 use App\Models\Setting;
-use App\Services\Payment\Exceptions\PaymentException;
+use App\Services\Payment\PaymentMethodAvailability;
 
 class SettingsService
 {
     public function __construct(
-        private OrderService $orderService
+        private OrderService $orderService,
+        private PaymentMethodAvailability $paymentAvailability
     ) {}
 
     public function getSettings()
@@ -44,7 +45,9 @@ class SettingsService
                 ->sorted()
                 ->with('acquirer')
                 ->get()
-                ->filter(fn (PaymentMethod $method) => $this->isPaymentMethodAvailable($method))
+                ->filter(fn (PaymentMethod $method) =>
+                    $this->paymentAvailability->isAvailable($method)
+                )
                 ->map(fn ($method) => [
                 'id' => $method->id,
                 'name' => $method->name,
@@ -64,26 +67,5 @@ class SettingsService
                 'label' => $case->getLabel(),
             ]),
         ];
-    }
-
-    private function isPaymentMethodAvailable(PaymentMethod $method): bool
-    {
-        // Offline payment method (cash).
-        if ($method->acquirer_id === null) {
-            return $method->gateway === null
-                && $method->payment_method_type !== 'sbp';
-        }
-
-        $acquirer = $method->acquirer;
-
-        if (!$acquirer || !$acquirer->is_active) {
-            return false;
-        }
-
-        try {
-            return $acquirer->gateway()->isAvailable();
-        } catch (PaymentException) {
-            return false;
-        }
     }
 }

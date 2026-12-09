@@ -9,6 +9,8 @@ use App\Enums\TransactionStatus;
 use App\Exceptions\InsufficientStockException;
 use App\Exceptions\PriceChangedException;
 use App\Exceptions\InvalidOrderStatusException;
+use App\Exceptions\UnavailablePaymentMethodException;
+use App\Services\Payment\PaymentMethodAvailability;
 use App\Http\Resources\Api\V1\DeliveryMethodResource;
 use App\Http\Resources\Api\V1\PaymentMethodResource;
 use App\Models\Cart;
@@ -23,84 +25,102 @@ use Illuminate\Support\Facades\DB;
 
 class OrderService
 {
+    public function __construct(
+        private PaymentMethodAvailability $paymentAvailability
+    ) {}
+
     public function createOrderFromCart(Cart $cart, CreateOrderData $data): Order
-{
-    $result = DB::transaction(function () use ($cart, $data) {
-        $products = $this->lockProductsForCartItems($cart->items);
+    {
+        $result = DB::transaction(function () use ($cart, $data) {
 
-        $this->validateStock($cart->items, $products);
+            $paymentMethod = PaymentMethod::query()
+            ->with('acquirer')
+            ->find($data->paymentMethod);
 
-        $priceChangedItems = $this->refreshChangedCartPrices(
-            $cart,
-            $cart->items,
-            $products
-        );
+            if (
+                ! $paymentMethod
+                || ! $this->paymentAvailability->isAvailable($paymentMethod)
+            ) {
+                throw new UnavailablePaymentMethodException(
+                    'Выбранный способ оплаты временно недоступен'
+                );
+            }
 
-        if (! empty($priceChangedItems)) {
+            $products = $this->lockProductsForCartItems($cart->items);
+
+            $this->validateStock($cart->items, $products);
+
+            $priceChangedItems = $this->refreshChangedCartPrices(
+                $cart,
+                $cart->items,
+                $products
+            );
+
+            if (! empty($priceChangedItems)) {
+                return [
+                    'order' => null,
+                    'price_changed_items' => $priceChangedItems,
+                ];
+            }
+
+            $order = Order::create([
+                'customer_id' => $cart->customer_id,
+                'subtotal' => $cart->total_amount,
+                'total_amount' => $this->calculateTotalAmount($cart, $data),
+                'delivery_method_id' => $data->deliveryMethod,
+                'delivery_cost' => $this->getDeliveryCost($data->deliveryMethod),
+                'delivery_phone' => $data->deliveryPhone,
+                'delivery_notes' => $data->deliveryNotes,
+                'delivery_street' => $data->deliveryStreet,
+                'delivery_city' => $data->deliveryCity,
+                'delivery_apartment' => $data->deliveryApartment,
+                'delivery_postal_code' => $data->deliveryPostalCode,
+                'delivery_latitude' => $data->deliveryLatitude,
+                'delivery_longitude' => $data->deliveryLongitude,
+                'delivery_building' => $data->deliveryBuilding,
+                'delivery_entrance' => $data->deliveryEntrance,
+                'delivery_floor' => $data->deliveryFloor,
+                'payment_method_id' => $data->paymentMethod,
+                'payment_status' => PaymentStatus::PENDING->value,
+                'status' => OrderStatus::PENDING->value,
+                'notes' => $data->notes,
+            ]);
+
+            $this->createOrderItems($order, $cart->items);
+            $order->recalculateTotals();
+            $this->decrementStock($cart->items, $products);
+
+            $cart->items()->delete();
+            $cart->update([
+                'total_items' => 0,
+                'total_amount' => 0,
+            ]);
+
+            $order->load([
+                'orderItems',
+                'paymentMethod',
+                'deliveryMethod',
+            ]);
+
+            $order->customer->notify(
+                new OrderCreatedNotification($order)
+            );
+
             return [
-                'order' => null,
-                'price_changed_items' => $priceChangedItems,
+                'order' => $order,
+                'price_changed_items' => [],
             ];
+        });
+
+        if (! empty($result['price_changed_items'])) {
+            throw new PriceChangedException(
+                'Цена товара изменилась',
+                $result['price_changed_items']
+            );
         }
 
-        $order = Order::create([
-            'customer_id' => $cart->customer_id,
-            'subtotal' => $cart->total_amount,
-            'total_amount' => $this->calculateTotalAmount($cart, $data),
-            'delivery_method_id' => $data->deliveryMethod,
-            'delivery_cost' => $this->getDeliveryCost($data->deliveryMethod),
-            'delivery_phone' => $data->deliveryPhone,
-            'delivery_notes' => $data->deliveryNotes,
-            'delivery_street' => $data->deliveryStreet,
-            'delivery_city' => $data->deliveryCity,
-            'delivery_apartment' => $data->deliveryApartment,
-            'delivery_postal_code' => $data->deliveryPostalCode,
-            'delivery_latitude' => $data->deliveryLatitude,
-            'delivery_longitude' => $data->deliveryLongitude,
-            'delivery_building' => $data->deliveryBuilding,
-            'delivery_entrance' => $data->deliveryEntrance,
-            'delivery_floor' => $data->deliveryFloor,
-            'payment_method_id' => $data->paymentMethod,
-            'payment_status' => PaymentStatus::PENDING->value,
-            'status' => OrderStatus::PENDING->value,
-            'notes' => $data->notes,
-        ]);
-
-        $this->createOrderItems($order, $cart->items);
-        $order->recalculateTotals();
-        $this->decrementStock($cart->items, $products);
-
-        $cart->items()->delete();
-        $cart->update([
-            'total_items' => 0,
-            'total_amount' => 0,
-        ]);
-
-        $order->load([
-            'orderItems',
-            'paymentMethod',
-            'deliveryMethod',
-        ]);
-
-        $order->customer->notify(
-            new OrderCreatedNotification($order)
-        );
-
-        return [
-            'order' => $order,
-            'price_changed_items' => [],
-        ];
-    });
-
-    if (! empty($result['price_changed_items'])) {
-        throw new PriceChangedException(
-            'Цена товара изменилась',
-            $result['price_changed_items']
-        );
+        return $result['order'];
     }
-
-    return $result['order'];
-}
 
     public function updateOrderStatus(Order $order, OrderStatus $status): Order
     {
