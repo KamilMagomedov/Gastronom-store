@@ -6,6 +6,7 @@ use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
 use App\Models\PaymentMethod;
 use App\Models\Setting;
+use App\Services\Payment\Exceptions\PaymentException;
 
 class SettingsService
 {
@@ -39,7 +40,12 @@ class SettingsService
 
             // Dynamic data from services
             'delivery_methods' => $this->orderService->getDeliveryOptions(),
-            'payment_methods' => PaymentMethod::active()->sorted()->with('acquirer')->get()->map(fn ($method) => [
+            'payment_methods' => PaymentMethod::active()
+                ->sorted()
+                ->with('acquirer')
+                ->get()
+                ->filter(fn (PaymentMethod $method) => $this->isPaymentMethodAvailable($method))
+                ->map(fn ($method) => [
                 'id' => $method->id,
                 'name' => $method->name,
                 'description' => $method->description,
@@ -48,7 +54,7 @@ class SettingsService
                     'name' => $method->acquirer->name,
                     'code' => $method->acquirer->code,
                 ] : null,
-            ]),
+            ])->values(),
             'order_statuses' => collect(OrderStatus::cases())->map(fn ($case) => [
                 'value' => $case->value,
                 'label' => $case->getLabel(),
@@ -58,5 +64,26 @@ class SettingsService
                 'label' => $case->getLabel(),
             ]),
         ];
+    }
+
+    private function isPaymentMethodAvailable(PaymentMethod $method): bool
+    {
+        // Offline payment method (cash).
+        if ($method->acquirer_id === null) {
+            return $method->gateway === null
+                && $method->payment_method_type !== 'sbp';
+        }
+
+        $acquirer = $method->acquirer;
+
+        if (!$acquirer || !$acquirer->is_active) {
+            return false;
+        }
+
+        try {
+            return $acquirer->gateway()->isAvailable();
+        } catch (PaymentException) {
+            return false;
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api\V1;
 
+use App\Models\Acquirer;
 use App\Models\PaymentMethod;
 use App\Models\Setting;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -92,35 +93,56 @@ class SettingsApiTest extends TestCase
 
     public function test_settings_returns_payment_methods_with_gateway(): void
     {
+        // Fake server credentials. No real bank requests.
+        config()->set('services.tinkoff', [
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        $acquirer = Acquirer::factory()->create([
+            'code' => 'tinkoff',
+            'config' => [],
+            'is_active' => true,
+        ]);
+
         PaymentMethod::factory()->online()->create([
             'name' => 'Банковская карта',
+            'acquirer_id' => $acquirer->id,
+            'is_active' => true,
         ]);
 
         PaymentMethod::factory()->sbp()->create([
             'name' => 'СБП',
+            'acquirer_id' => $acquirer->id,
+            'is_active' => true,
         ]);
 
         PaymentMethod::factory()->cash()->create([
             'name' => 'Наличные',
+            'acquirer_id' => null,
             'gateway' => null,
+            'is_active' => true,
         ]);
 
         $response = $this->getJson('/api/v1/settings');
 
-        $response->assertStatus(200);
+        $response->assertOk();
 
-        $paymentMethods = $response->json('data.payment_methods');
+        $methods = collect(
+            $response->json('data.payment_methods')
+        );
 
-        $this->assertCount(3, $paymentMethods);
+        $this->assertCount(3, $methods);
 
-        $onlineMethod = collect($paymentMethods)->firstWhere('name', 'Банковская карта');
-        $this->assertNotNull($onlineMethod);
+        foreach (['Банковская карта', 'СБП', 'Наличные'] as $name) {
+            $this->assertNotNull($methods->firstWhere('name', $name));
+        }
 
-        $sbpMethod = collect($paymentMethods)->firstWhere('name', 'СБП');
-        $this->assertNotNull($sbpMethod);
+        $card = $methods->firstWhere('name', 'Банковская карта');
 
-        $cashMethod = collect($paymentMethods)->firstWhere('name', 'Наличные');
-        $this->assertNotNull($cashMethod);
+        $this->assertSame('tinkoff', $card['acquirer']['code']);
+        $this->assertArrayNotHasKey('config', $card['acquirer']);
     }
 
     public function test_settings_api_returns_default_values_when_no_settings_exist()
@@ -195,5 +217,83 @@ class SettingsApiTest extends TestCase
 
         $this->assertIsArray($setting->value);
         $this->assertEquals($jsonData, $setting->value);
+    }
+
+    public function test_settings_hides_unavailable_tinkoff_payment_methods(): void
+    {
+        config()->set('services.tinkoff', [
+            'api_url' => null,
+            'terminal_key' => null,
+            'secret_key' => null,
+        ]);
+
+        $acquirer = Acquirer::factory()->create([
+            'code' => 'tinkoff',
+            'config' => [],
+            'is_active' => true,
+        ]);
+
+        PaymentMethod::factory()->online()->create([
+            'name' => 'Банковская карта',
+            'acquirer_id' => $acquirer->id,
+        ]);
+
+        PaymentMethod::factory()->sbp()->create([
+            'name' => 'СБП',
+            'acquirer_id' => $acquirer->id,
+        ]);
+
+        PaymentMethod::factory()->cash()->create([
+            'name' => 'Наличные',
+            'acquirer_id' => null,
+            'gateway' => null,
+        ]);
+
+        $response = $this->getJson('/api/v1/settings');
+
+        $response->assertOk();
+
+        $names = collect($response->json('data.payment_methods'))
+            ->pluck('name')
+            ->values()
+            ->all();
+
+        $this->assertSame(['Наличные'], $names);
+    }
+
+    public function test_settings_hides_disabled_tinkoff_payment_methods(): void
+    {
+        config()->set('services.tinkoff', [
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        $acquirer = Acquirer::factory()->create([
+            'code' => 'tinkoff',
+            'config' => [],
+            'is_active' => false,
+        ]);
+
+        PaymentMethod::factory()->online()->create([
+            'name' => 'Банковская карта',
+            'acquirer_id' => $acquirer->id,
+        ]);
+
+        PaymentMethod::factory()->cash()->create([
+            'name' => 'Наличные',
+            'acquirer_id' => null,
+            'gateway' => null,
+        ]);
+
+        $response = $this->getJson('/api/v1/settings');
+
+        $response->assertOk();
+
+        $names = collect($response->json('data.payment_methods'))
+            ->pluck('name')
+            ->all();
+
+        $this->assertSame(['Наличные'], $names);
     }
 }
