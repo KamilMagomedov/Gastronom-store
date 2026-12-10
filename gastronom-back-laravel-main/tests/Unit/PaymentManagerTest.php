@@ -130,4 +130,54 @@ class PaymentManagerTest extends TestCase
 
         $this->assertNull($result);
     }
+
+    public function test_acquirer_linked_payment_is_online_without_loaded_relation(): void
+    {
+        $paymentMethod = new PaymentMethod([
+            'name' => 'Банковская карта',
+            'acquirer_id' => 123,
+            'gateway' => null,
+            'is_active' => true,
+        ]);
+
+        $this->assertFalse(
+            $paymentMethod->relationLoaded('acquirer')
+        );
+
+        $this->assertTrue(
+            app(PaymentManager::class)->isOnlinePayment($paymentMethod)
+        );
+    }
+
+    public function test_gateway_resolves_acquirer_without_loaded_relation(): void
+    {
+        config()->set('services.tinkoff', [
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        $acquirer = \App\Models\Acquirer::factory()->create([
+            'code' => 'tinkoff',
+            'config' => [],
+            'is_active' => true,
+        ]);
+
+        $method = PaymentMethod::factory()->online()->create([
+            'name' => 'Банковская карта',
+            'acquirer_id' => $acquirer->id,
+            'gateway' => null,
+            'is_active' => true,
+        ]);
+
+        $this->assertFalse(
+            $method->relationLoaded('acquirer')
+        );
+
+        $gateway = app(PaymentManager::class)
+            ->gatewayForPaymentMethod($method);
+
+        $this->assertNotNull($gateway);
+        $this->assertTrue($method->relationLoaded('acquirer'));
+    }
 }

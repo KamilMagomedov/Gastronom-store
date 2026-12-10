@@ -47,22 +47,41 @@ class PaymentManager
         }
     }
 
-    public function gatewayForPaymentMethod(PaymentMethod $paymentMethod): ?PaymentGateway
-    {
+    public function gatewayForPaymentMethod(
+        PaymentMethod $paymentMethod
+    ): ?PaymentGateway {
         if (! $this->isOnlinePayment($paymentMethod)) {
             return null;
         }
 
-        if ($paymentMethod->relationLoaded('acquirer') && $paymentMethod->acquirer) {
+        // Explicitly load the linked acquirer when needed.
+        if ($paymentMethod->acquirer_id !== null) {
+            $paymentMethod->loadMissing('acquirer');
+        }
+
+        $acquirer = $paymentMethod->relationLoaded('acquirer')
+            ? $paymentMethod->acquirer
+            : null;
+
+        // Never fall back to another gateway if a linked
+        // acquirer is missing, disabled or misconfigured.
+        if ($paymentMethod->acquirer_id !== null || $acquirer !== null) {
+            if (! $acquirer || ! $acquirer->is_active) {
+                return null;
+            }
+
             try {
-                return $paymentMethod->acquirer->gateway();
+                return $acquirer->gateway();
             } catch (PaymentException) {
                 return null;
             }
         }
 
+        // Preserve legacy gateway resolution for existing orders.
         if ($paymentMethod->gateway) {
-            $code = $this->resolveGatewayName($paymentMethod->gateway);
+            $code = $this->resolveGatewayName(
+                $paymentMethod->gateway
+            );
 
             return $this->resolveByCode($code);
         }
@@ -77,11 +96,12 @@ class PaymentManager
 
     public function isOnlinePayment(PaymentMethod $paymentMethod): bool
     {
-        if ($paymentMethod->relationLoaded('acquirer') && $paymentMethod->acquirer) {
-            return true;
-        }
-
-        return $paymentMethod->gateway !== null;
+        return $paymentMethod->acquirer_id !== null
+            || (
+                $paymentMethod->relationLoaded('acquirer')
+                && $paymentMethod->acquirer !== null
+            )
+            || $paymentMethod->gateway !== null;
     }
 
     public function getAvailableGateways(): Collection
