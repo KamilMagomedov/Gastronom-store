@@ -73,7 +73,46 @@ class OrderApiService
         $order->loadMissing(['paymentMethod', 'orderItems', 'deliveryMethod', 'customer']);
 
         $paymentUrl = null;
+        $paymentInitiationStatus = 'not_required';
+
         $paymentMethod = $order->paymentMethod;
+
+        if (
+            $paymentMethod
+            && $this->paymentManager->isOnlinePayment($paymentMethod)
+        ) {
+            // Until a usable URL is returned, initiation is unconfirmed.
+            $paymentInitiationStatus = 'unknown';
+
+            try {
+                $result = $this->paymentManager->initiateOnlinePayment($order);
+
+                $url = $result['payment_url'] ?? null;
+
+                if (is_string($url) && trim($url) !== '') {
+                    $paymentUrl = $url;
+                    $paymentInitiationStatus = 'ready';
+                } else {
+                    \Illuminate\Support\Facades\Log::warning(
+                        'Auto-payment initiation returned no payment URL',
+                        ['order_id' => $order->id]
+                    );
+                }
+            } catch (\Throwable $e) {
+                \Illuminate\Support\Facades\Log::warning(
+                    'Auto-payment initiation failed',
+                    [
+                        'order_id' => $order->id,
+                        'error' => $e->getMessage(),
+                    ]
+                );
+            }
+        }
+
+        $order->payment_url = $paymentUrl;
+        $order->payment_initiation_status = $paymentInitiationStatus;
+
+        return $order;
 
         if ($paymentMethod && $this->paymentManager->isOnlinePayment($paymentMethod)) {
             try {

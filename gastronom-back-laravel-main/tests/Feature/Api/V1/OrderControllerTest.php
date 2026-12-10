@@ -19,6 +19,8 @@ use App\Models\OrderItem;
 use App\Models\PaymentMethod;
 use App\Models\Product;
 use App\Services\OrderService;
+use App\Services\Payment\PaymentManager;
+use Mockery\MockInterface;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -524,6 +526,11 @@ class OrderControllerTest extends TestCase
 
         $response->assertStatus(200)
             ->assertJson(['success' => true]);
+
+        $response->assertJsonPath(
+            'data.payment_initiation_status',
+            'not_required'
+        );
 
         $paymentUrl = $response->json('data.payment_url');
         $this->assertNull($paymentUrl);
@@ -1197,6 +1204,189 @@ class OrderControllerTest extends TestCase
             'id' => $cartItem->id,
             'cart_id' => $cart->id,
             'quantity' => 2,
+        ]);
+    }
+
+    public function test_store_reports_unknown_payment_initiation_after_timeout(): void
+    {
+        config()->set('services.tinkoff', [
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        $customer = Customer::factory()->create();
+        Sanctum::actingAs($customer, guard: 'customers');
+
+        $deliveryMethod = DeliveryMethod::factory()->create();
+
+        $acquirer = Acquirer::factory()->tinkoff()->create([
+            'config' => [],
+            'is_active' => true,
+        ]);
+
+        $paymentMethod = PaymentMethod::factory()->create([
+            'name' => 'Банковская карта',
+            'gateway' => 'tinkoff_card',
+            'acquirer_id' => $acquirer->id,
+            'is_active' => true,
+        ]);
+
+        $product = Product::factory()->create([
+            'stock_quantity' => 10,
+            'in_stock' => true,
+            'price' => 50.00,
+        ]);
+
+        $cart = Cart::factory()->create([
+            'customer_id' => $customer->id,
+        ]);
+
+        CartItem::factory()->create([
+            'cart_id' => $cart->id,
+            'product_id' => $product->id,
+            'quantity' => 2,
+            'price' => 50.00,
+            'total' => 100.00,
+        ]);
+
+        // Simulate a timeout. No real bank request is sent.
+        $this->partialMock(
+            PaymentManager::class,
+            function (MockInterface $mock): void {
+                $mock->shouldReceive('initiateOnlinePayment')
+                    ->once()
+                    ->andThrow(
+                        new \RuntimeException('Simulated provider timeout')
+                    );
+            }
+        );
+
+        $ordersBefore = Order::count();
+
+        $response = $this->postJson($this->storeRoute, [
+            'delivery_method' => $deliveryMethod->id,
+            'payment_method' => $paymentMethod->id,
+            'delivery_phone' => '+1234567890',
+            'delivery_street' => 'Test Street',
+            'delivery_city' => 'Test City',
+            'delivery_apartment' => '123',
+            'delivery_postal_code' => '12345',
+            'delivery_latitude' => '40.71280000',
+            'delivery_longitude' => '-74.00600000',
+            'delivery_building' => 'A',
+            'delivery_entrance' => '5',
+            'delivery_floor' => '3',
+        ]);
+
+        // The order was created successfully.
+        $response->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.payment_url', null)
+            ->assertJsonPath(
+                'data.payment_initiation_status',
+                'unknown'
+            );
+
+        $this->assertSame(
+            $ordersBefore + 1,
+            Order::count()
+        );
+
+        // The order retains its reserved product quantity.
+        $this->assertSame(
+            8,
+            (int) $product->fresh()->stock_quantity
+        );
+    }
+
+    public function test_store_reports_ready_when_online_payment_url_is_returned(): void
+    {
+        config()->set('services.tinkoff', [
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        $customer = Customer::factory()->create();
+        Sanctum::actingAs($customer, guard: 'customers');
+
+        $deliveryMethod = DeliveryMethod::factory()->create();
+
+        $acquirer = Acquirer::factory()->tinkoff()->create([
+            'config' => [],
+            'is_active' => true,
+        ]);
+
+        $paymentMethod = PaymentMethod::factory()->create([
+            'name' => 'Банковская карта',
+            'gateway' => 'tinkoff_card',
+            'acquirer_id' => $acquirer->id,
+            'is_active' => true,
+        ]);
+
+        $product = Product::factory()->create([
+            'stock_quantity' => 10,
+            'in_stock' => true,
+            'price' => 50.00,
+        ]);
+
+        $cart = Cart::factory()->create([
+            'customer_id' => $customer->id,
+        ]);
+
+        CartItem::factory()->create([
+            'cart_id' => $cart->id,
+            'product_id' => $product->id,
+            'quantity' => 2,
+            'price' => 50.00,
+            'total' => 100.00,
+        ]);
+
+        // Mock the payment manager; no bank request is sent.
+        $this->partialMock(
+            PaymentManager::class,
+            function (MockInterface $mock): void {
+                $mock->shouldReceive('initiateOnlinePayment')
+                    ->once()
+                    ->andReturn([
+                        'payment_url' =>
+                            'https://pay.example.test/mock-payment',
+                        'transaction_id' => 123,
+                        'payment_method_type' => 'bank_card',
+                    ]);
+            }
+        );
+
+        $response = $this->postJson($this->storeRoute, [
+            'delivery_method' => $deliveryMethod->id,
+            'payment_method' => $paymentMethod->id,
+            'delivery_phone' => '+1234567890',
+            'delivery_street' => 'Test Street',
+            'delivery_city' => 'Test City',
+            'delivery_apartment' => '123',
+            'delivery_postal_code' => '12345',
+            'delivery_latitude' => '40.71280000',
+            'delivery_longitude' => '-74.00600000',
+            'delivery_building' => 'A',
+            'delivery_entrance' => '5',
+            'delivery_floor' => '3',
+        ]);
+
+        $response->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath(
+                'data.payment_initiation_status',
+                'ready'
+            )
+            ->assertJsonPath(
+                'data.payment_url',
+                'https://pay.example.test/mock-payment'
+            );
+
+        $this->assertDatabaseHas('orders', [
+            'customer_id' => $customer->id,
+            'payment_method_id' => $paymentMethod->id,
         ]);
     }
 }

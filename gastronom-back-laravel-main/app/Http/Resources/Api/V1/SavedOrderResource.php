@@ -25,6 +25,7 @@ class SavedOrderResource extends JsonResource
             'delivery_phone' => $this->delivery_phone,
             'payment_method' => PaymentMethodResource::make($this->paymentMethod),
             'payment_url' => $this->payment_url ?? null,
+            'payment_initiation_status' => $this->payment_initiation_status ?? null,
             'status' => $this->status,
             'payment_status' => $this->payment_status,
             'delivered_at' => $this->delivered_at,
