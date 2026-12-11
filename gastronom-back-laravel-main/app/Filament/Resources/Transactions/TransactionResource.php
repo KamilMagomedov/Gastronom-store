@@ -2,8 +2,6 @@
 
 namespace App\Filament\Resources\Transactions;
 
-use App\Filament\Resources\Transactions\Pages\CreateTransaction;
-use App\Filament\Resources\Transactions\Pages\EditTransaction;
 use App\Filament\Resources\Transactions\Pages\ListTransactions;
 use App\Filament\Resources\Transactions\Schemas\TransactionForm;
 use App\Filament\Resources\Transactions\Tables\TransactionsTable;
@@ -54,8 +52,6 @@ class TransactionResource extends Resource
     {
         return [
             'index' => ListTransactions::route('/'),
-            'create' => CreateTransaction::route('/create'),
-            'edit' => EditTransaction::route('/{record}/edit'),
         ];
     }
 
@@ -66,12 +62,12 @@ class TransactionResource extends Resource
 
     public static function canEdit(Model $record): bool
     {
-        return true;
+        return false;
     }
 
     public static function canCreate(): bool
     {
-        return true;
+        return false;
     }
 
     public static function canDelete(Model $record): bool

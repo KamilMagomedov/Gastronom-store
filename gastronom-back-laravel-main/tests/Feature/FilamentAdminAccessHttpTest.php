@@ -45,4 +45,38 @@ class FilamentAdminAccessHttpTest extends TestCase
             ->get('/admin')
             ->assertForbidden();
     }
+
+    public function test_allowed_admin_can_view_transactions_list(): void
+    {
+        config()->set('admin.allowed_emails', [
+            'admin@example.test',
+        ]);
+
+        $admin = User::factory()->create([
+            'email' => 'admin@example.test',
+        ]);
+
+        $this->actingAs($admin)
+            ->get('/admin/transactions')
+            ->assertOk();
+    }
+
+    public function test_admin_cannot_open_transaction_mutation_pages(): void
+    {
+        config()->set('admin.allowed_emails', [
+            'admin@example.test',
+        ]);
+
+        $admin = User::factory()->create([
+            'email' => 'admin@example.test',
+        ]);
+
+        $this->actingAs($admin);
+
+        $this->get('/admin/transactions/create')
+            ->assertNotFound();
+
+        $this->get('/admin/transactions/1/edit')
+            ->assertNotFound();
+    }
 }

@@ -5,8 +5,6 @@ namespace App\Filament\Resources\Transactions\Tables;
 use App\Enums\PaymentGateway;
 use App\Enums\PaymentMethod;
 use App\Enums\TransactionStatus;
-use Filament\Actions\CreateAction;
-use Filament\Actions\EditAction;
 use Filament\Actions\ViewAction;
 use Filament\Forms;
 use Filament\Tables;
@@ -105,13 +103,10 @@ class TransactionsTable
                     }),
             ])
             ->actions([
-                EditAction::make(),
                 ViewAction::make(),
             ])
             ->bulkActions([])
-            ->emptyStateActions([
-                CreateAction::make(),
-            ])
+            ->emptyStateActions([])
             ->defaultSort('created_at', 'desc');
     }
 }
