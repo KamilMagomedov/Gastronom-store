@@ -3,7 +3,11 @@
 namespace App\Services\Payment;
 
 use App\Enums\TransactionStatus;
+use App\Enums\OrderStatus;
+use App\Enums\PaymentStatus;
 use App\Models\Transaction;
+use App\Models\Order;
+use Illuminate\Support\Facades\DB;
 use App\Services\Payment\Exceptions\PaymentException;
 use App\Services\Payment\Gateways\TinkoffGateway;
 
@@ -249,4 +253,143 @@ class TinkoffReconciliationService
         ),
     ];
   }
+
+    public function confirmFromBank(
+        Transaction $transaction,
+        TinkoffGateway $gateway
+    ): Transaction {
+        $before = $transaction->fresh();
+
+        if (! $before) {
+            throw new PaymentException(
+                'Transaction changed during reconciliation'
+            );
+        }
+
+        // Already completed: never initiate another bank request.
+        if ($before->status === TransactionStatus::COMPLETED) {
+            return $before;
+        }
+
+        // Verify the actual result with the bank first.
+        $summary = $this->inspectSummary($before, $gateway);
+
+        // Only a verified CONFIRMED payment can be applied.
+        if (($summary['classification'] ?? null) !== 'confirmed') {
+            return $before->fresh();
+        }
+
+        $bankPaymentId = $summary['payment_id'] ?? null;
+
+        if (
+            ! is_string($bankPaymentId)
+            || $bankPaymentId === ''
+            || ! ctype_digit($bankPaymentId)
+        ) {
+            throw new PaymentException(
+                'Invalid bank payment ID'
+            );
+        }
+
+        return DB::transaction(function () use (
+            $before,
+            $bankPaymentId
+        ): Transaction {
+            // Re-read under a database lock. The webhook may
+            // have updated this transaction since CheckOrder.
+            $current = Transaction::query()
+                ->whereKey($before->id)
+                ->lockForUpdate()
+                ->first();
+
+            if (
+                ! $current
+                || $current->status !== TransactionStatus::PROCESSING
+                || $current->gateway !== 'tinkoff'
+                || $current->gateway !== $before->gateway
+                || $current->gateway_order_id !== $before->gateway_order_id
+                || $current->gateway_transaction_id
+                    !== $before->gateway_transaction_id
+                || $current->order_id !== $before->order_id
+                || (string) $current->amount !== (string) $before->amount
+            ) {
+                throw new PaymentException(
+                    'Transaction changed during reconciliation'
+                );
+            }
+
+            if (
+                $current->gateway_transaction_id !== null
+                && (string) $current->gateway_transaction_id
+                    !== $bankPaymentId
+            ) {
+                throw new PaymentException(
+                    'Bank payment ID mismatch'
+                );
+            }
+
+            $order = Order::query()
+                ->whereKey($current->order_id)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $order) {
+                throw new PaymentException(
+                    'Order is not available for reconciliation'
+                );
+            }
+
+            // Cancelled/refunded orders require manual review.
+            if (
+                in_array(
+                    $order->getRawOriginal('status'),
+                    [
+                        OrderStatus::CANCELLED->value,
+                        OrderStatus::REFUNDED->value,
+                    ],
+                    true
+                )
+                || in_array(
+                    $order->getRawOriginal('payment_status'),
+                    [
+                        PaymentStatus::PAID->value,
+                        PaymentStatus::REFUNDED->value,
+                        PaymentStatus::PARTIALLY_REFUNDED->value,
+                    ],
+                    true
+                )
+                || (string) $order->total_amount
+                    !== (string) $current->amount
+            ) {
+                throw new PaymentException(
+                    'Order is not eligible for automatic payment confirmation'
+                );
+            }
+
+            // Another completed payment must never be overwritten.
+            $hasOtherCompletedPayment = Transaction::query()
+                ->where('order_id', $order->id)
+                ->where('id', '!=', $current->id)
+                ->where('status', TransactionStatus::COMPLETED->value)
+                ->exists();
+
+            if ($hasOtherCompletedPayment) {
+                throw new PaymentException(
+                    'Order already has another completed payment'
+                );
+            }
+
+            $current->update([
+                'gateway_transaction_id' => $bankPaymentId,
+                'status' => TransactionStatus::COMPLETED,
+                'processed_at' => now(),
+            ]);
+
+            $order->update([
+                'payment_status' => PaymentStatus::PAID->value,
+            ]);
+
+            return $current->refresh();
+        }, 3);
+    }
 }
