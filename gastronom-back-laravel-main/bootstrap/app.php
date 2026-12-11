@@ -76,7 +76,8 @@ return Application::configure(basePath: dirname(__DIR__))
                 );
             }
 
-            abort($e->getStatusCode(), $e->getMessage());
+            // Let Laravel render the normal HTML error response.
+            return null;
         });
     })
     ->create();
