@@ -291,7 +291,18 @@ class HomeCategoriesApiTest extends TestCase
             ]
         );
 
-        $this->activeCategories = Category::factory(5)->create(['is_active' => true]);
-        $this->inactiveCategories = Category::factory(3)->create(['is_active' => false]);
+        $this->activeCategories = Category::factory(5)
+        ->sequence(fn ($sequence) => [
+            'name' => 'Home Active Category ' . $sequence->index,
+            'slug' => 'home-active-category-' . $sequence->index,
+        ])
+        ->create(['is_active' => true]);
+
+        $this->inactiveCategories = Category::factory(3)
+        ->sequence(fn ($sequence) => [
+            'name' => 'Home Inactive Category ' . $sequence->index,
+            'slug' => 'home-inactive-category-' . $sequence->index,
+        ])
+        ->create(['is_active' => false]);
     }
 }

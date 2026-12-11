@@ -4,6 +4,7 @@ namespace App\Services\Payment\Gateways;
 
 use App\Enums\PaymentStatus;
 use App\Enums\TransactionStatus;
+use App\Enums\OrderStatus;
 use App\Models\Order;
 use App\Models\Transaction;
 use App\Services\Payment\Contracts\PaymentGateway;
@@ -106,6 +107,45 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                 === PaymentStatus::PAID->value
             ) {
                 throw new PaymentException('Order is already paid');
+            }
+
+            if (
+                $lockedOrder->getRawOriginal('status')
+                === OrderStatus::CANCELLED->value
+            ) {
+                throw new PaymentException(
+                    'Cannot initiate payment for cancelled order'
+                );
+            }
+
+            // A confirmed payment must block another initialization,
+            // even if the order's payment_status is stale.
+            $hasCompletedPayment = Transaction::query()
+                ->where('order_id', $lockedOrder->id)
+                ->where('status', TransactionStatus::COMPLETED->value)
+                ->exists();
+
+            if ($hasCompletedPayment) {
+                throw new PaymentException(
+                    'Order already has a completed payment'
+                );
+            }
+
+            // Do not initiate payment when another gateway
+            // already has an unresolved payment attempt.
+            $hasOtherActivePayment = Transaction::query()
+                ->where('order_id', $lockedOrder->id)
+                ->where('gateway', '!=', $this->getGatewayName())
+                ->whereIn('status', [
+                    TransactionStatus::PENDING->value,
+                    TransactionStatus::PROCESSING->value,
+                ])
+                ->exists();
+
+            if ($hasOtherActivePayment) {
+            throw new PaymentException(
+                'Order has an active payment with another gateway'
+            );
             }
 
             $existingTransaction = Transaction::query()

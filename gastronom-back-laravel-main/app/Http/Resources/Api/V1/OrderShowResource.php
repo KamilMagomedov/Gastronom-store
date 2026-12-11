@@ -83,6 +83,10 @@ class OrderShowResource extends JsonResource
             'status' => $this->status,
             'payment_status' => $this->payment_status,
 
+            'payment_initiation_status' => $this->payment_initiation_status ?? null,
+
+            'payment_url' => $this->payment_url ?? null,
+
             'delivered_at' => $this->delivered_at,
             'created_at' => $this->created_at,
 

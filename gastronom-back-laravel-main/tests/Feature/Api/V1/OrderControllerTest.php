@@ -1389,4 +1389,250 @@ class OrderControllerTest extends TestCase
             'payment_method_id' => $paymentMethod->id,
         ]);
     }
+
+    public function test_show_restores_processing_payment_without_new_bank_request(): void
+    {
+        $customer = Customer::factory()->create();
+
+        Sanctum::actingAs($customer, guard: 'customers');
+
+        $acquirer = Acquirer::factory()->tinkoff()->create([
+            'config' => [],
+            'is_active' => true,
+        ]);
+
+        $paymentMethod = PaymentMethod::factory()->create([
+            'name' => 'Банковская карта',
+            'gateway' => 'tinkoff_card',
+            'acquirer_id' => $acquirer->id,
+            'is_active' => true,
+        ]);
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'payment_method_id' => $paymentMethod->id,
+            'status' => OrderStatus::PENDING->value,
+            'payment_status' => PaymentStatus::PENDING->value,
+        ]);
+
+        $transaction = Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'gateway' => 'tinkoff',
+            'gateway_order_id' => 'test-unknown-payment',
+            'gateway_transaction_id' => null,
+            'status' => TransactionStatus::PROCESSING,
+            'gateway_response' => null,
+        ]);
+
+        // Any unexpected HTTP request is intercepted.
+        \Illuminate\Support\Facades\Http::fake();
+
+        $response = $this->getJson(
+            route('api.v1.orders.show', $order)
+        );
+
+        $response->assertOk()
+            ->assertJsonPath(
+                'data.payment_initiation_status',
+                'unknown'
+            )
+            ->assertJsonPath('data.payment_url', null);
+
+        // Reading an order must never initiate another payment.
+        \Illuminate\Support\Facades\Http::assertNothingSent();
+
+        // The existing payment attempt must remain unchanged.
+        $this->assertDatabaseHas('transactions', [
+            'id' => $transaction->id,
+            'order_id' => $order->id,
+            'status' => TransactionStatus::PROCESSING->value,
+            'gateway_order_id' => 'test-unknown-payment',
+        ]);
+
+        $this->assertSame(
+            1,
+            Transaction::where('order_id', $order->id)->count()
+        );
+
+        // The transaction was completed, but the order
+        // payment status has not yet been updated.
+        $transaction->update([
+            'status' => TransactionStatus::COMPLETED,
+        ]);
+
+        $completedResponse = $this->getJson(
+            route('api.v1.orders.show', $order)
+        );
+
+        $completedResponse->assertOk()
+            ->assertJsonPath(
+                'data.payment_initiation_status',
+                'unknown'
+            )
+            ->assertJsonPath('data.payment_url', null);
+
+        \Illuminate\Support\Facades\Http::assertNothingSent();
+
+        $this->assertSame(
+            PaymentStatus::PENDING->value,
+            $order->fresh()->payment_status
+        );
+    }
+
+    public function test_show_restores_pending_payment_url_without_new_bank_request(): void
+    {
+        $customer = Customer::factory()->create();
+        Sanctum::actingAs($customer, guard: 'customers');
+
+        $acquirer = Acquirer::factory()->tinkoff()->create([
+            'config' => [],
+            'is_active' => true,
+        ]);
+
+        $paymentMethod = PaymentMethod::factory()->create([
+            'name' => 'Банковская карта',
+            'gateway' => 'tinkoff_card',
+            'acquirer_id' => $acquirer->id,
+            'is_active' => true,
+        ]);
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'payment_method_id' => $paymentMethod->id,
+            'status' => OrderStatus::PENDING->value,
+            'payment_status' => PaymentStatus::PENDING->value,
+        ]);
+
+        $paymentUrl = 'https://pay.example.test/checkout/123';
+
+        $transaction = Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'amount' => $order->total_amount,
+            'currency' => 'RUB',
+            'gateway' => 'tinkoff',
+            'gateway_order_id' => 'test-pending-123',
+            'gateway_transaction_id' => 'bank-payment-123',
+            'status' => TransactionStatus::PENDING,
+            'gateway_response' => [
+                'PaymentURL' => $paymentUrl,
+            ],
+        ]);
+
+        \Illuminate\Support\Facades\Http::fake();
+
+        $response = $this->getJson(
+            route('api.v1.orders.show', $order)
+        );
+
+        $response->assertOk()
+            ->assertJsonPath(
+                'data.payment_initiation_status',
+                'ready'
+            )
+            ->assertJsonPath(
+                'data.payment_url',
+                $paymentUrl
+            );
+
+        \Illuminate\Support\Facades\Http::assertNothingSent();
+
+        $this->assertSame(
+            1,
+            $order->transactions()->count()
+        );
+
+        $this->assertSame(
+            TransactionStatus::PENDING,
+            $transaction->fresh()->status
+        );
+
+        // The payment attempt has failed, but its old URL
+        // is still present in the stored gateway response.
+        $transaction->update([
+            'status' => TransactionStatus::FAILED,
+        ]);
+
+        $failedResponse = $this->getJson(
+            route('api.v1.orders.show', $order)
+        );
+
+        $failedResponse->assertOk()
+            ->assertJsonPath(
+                'data.payment_initiation_status',
+                'failed'
+            )
+            ->assertJsonPath('data.payment_url', null);
+
+        \Illuminate\Support\Facades\Http::assertNothingSent();
+    }
+
+    public function test_show_does_not_offer_payment_link_for_paid_or_cancelled_order(): void
+    {
+        $customer = Customer::factory()->create();
+        Sanctum::actingAs($customer, guard: 'customers');
+
+        $acquirer = Acquirer::factory()->tinkoff()->create([
+            'config' => [],
+            'is_active' => true,
+        ]);
+
+        $paymentMethod = PaymentMethod::factory()->create([
+            'name' => 'Банковская карта',
+            'gateway' => 'tinkoff_card',
+            'acquirer_id' => $acquirer->id,
+            'is_active' => true,
+        ]);
+
+        $cases = [
+            [
+                'status' => OrderStatus::PENDING->value,
+                'payment_status' => PaymentStatus::PAID->value,
+            ],
+            [
+                'status' => OrderStatus::CANCELLED->value,
+                'payment_status' => PaymentStatus::PENDING->value,
+            ],
+        ];
+
+        \Illuminate\Support\Facades\Http::fake();
+
+        foreach ($cases as $case) {
+            $order = Order::factory()->create([
+                'customer_id' => $customer->id,
+                'payment_method_id' => $paymentMethod->id,
+                'status' => $case['status'],
+                'payment_status' => $case['payment_status'],
+            ]);
+
+            Transaction::factory()->create([
+                'order_id' => $order->id,
+                'customer_id' => $customer->id,
+                'amount' => $order->total_amount,
+                'currency' => 'RUB',
+                'payment_method' => 'card',
+                'gateway' => 'tinkoff',
+                'gateway_order_id' => 'attempt-'.$order->id,
+                'gateway_transaction_id' => 'bank-'.$order->id,
+                'status' => TransactionStatus::PENDING,
+                'gateway_response' => [
+                    'PaymentURL' => 'https://pay.example.test/123',
+                ],
+            ]);
+
+            $response = $this->getJson(
+                route('api.v1.orders.show', $order)
+            );
+
+            $response->assertOk()
+                ->assertJsonPath('data.payment_url', null)
+                ->assertJsonPath(
+                    'data.payment_initiation_status',
+                    null
+                );
+        }
+
+        \Illuminate\Support\Facades\Http::assertNothingSent();
+    }
 }

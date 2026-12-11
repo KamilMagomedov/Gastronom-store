@@ -14,6 +14,7 @@ use App\Repositories\OrderRepository;
 use App\Services\OrderApiService;
 use App\Services\OrderService;
 use App\Services\Payment\PaymentManager;
+use App\Services\Payment\OrderPaymentStateReader;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -453,7 +454,8 @@ class OrderRepeatControllerTest extends TestCase
                     $orderRepository,
                     $orderService,
                     $cartRepository,
-                    $paymentManager
+                    $paymentManager,
+                    app(\App\Services\Payment\OrderPaymentStateReader::class)
                 );
             }
 

@@ -15,6 +15,7 @@ use App\Models\Product;
 use App\Repositories\CartRepository;
 use App\Repositories\OrderRepository;
 use App\Services\Payment\PaymentManager;
+use App\Services\Payment\OrderPaymentStateReader;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -26,7 +27,8 @@ class OrderApiService
         private OrderRepository $orderRepository,
         private OrderService $orderService,
         private CartRepository $cartRepository,
-        private PaymentManager $paymentManager
+        private PaymentManager $paymentManager,
+        private OrderPaymentStateReader $paymentStateReader
     ) {}
 
     public function getOrders(int $perPage = 15, int $page = 1)
@@ -49,6 +51,18 @@ class OrderApiService
         if (! Gate::forUser(auth('customers')->user())->allows('order-owner', $order)) {
             throw new UnauthorizedException('Access denied', 403);
         }
+
+        $paymentState = $this->paymentStateReader->read($order);
+
+        $order->setAttribute(
+            'payment_initiation_status',
+            $paymentState['status']
+        );
+
+        $order->setAttribute(
+            'payment_url',
+            $paymentState['payment_url']
+        );
 
         return $order;
     }

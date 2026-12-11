@@ -3,10 +3,12 @@
 namespace Tests\Unit;
 
 use App\Enums\TransactionStatus;
+use App\Enums\OrderStatus;
 use App\Models\Customer;
 use App\Models\Order;
 use App\Models\Transaction;
 use App\Services\Payment\Gateways\TinkoffGateway;
+use App\Services\Payment\Exceptions\PaymentException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Http\Client\ConnectionException;
@@ -29,6 +31,7 @@ class TinkoffGatewayTest extends TestCase
 
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
+            'status' => \App\Enums\OrderStatus::PENDING->value,
             'payment_status' => 'pending',
         ]);
 
@@ -152,11 +155,13 @@ class TinkoffGatewayTest extends TestCase
         $existingOrder = Order::factory()->create([
             'customer_id' => $firstCustomer->id,
             'payment_status' => 'pending',
+            'status' => OrderStatus::PENDING->value,
         ]);
 
         $targetOrder = Order::factory()->create([
             'customer_id' => $secondCustomer->id,
             'payment_status' => 'pending',
+            'status' => OrderStatus::PENDING->value,
         ]);
 
         $config = [
@@ -235,6 +240,7 @@ class TinkoffGatewayTest extends TestCase
 
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
+            'status' => \App\Enums\OrderStatus::PENDING->value,
             'payment_status' => 'pending',
         ]);
 
@@ -386,6 +392,7 @@ class TinkoffGatewayTest extends TestCase
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
             'payment_status' => 'pending',
+            'status' => OrderStatus::PENDING->value,
         ]);
 
         $config = [
@@ -860,5 +867,211 @@ class TinkoffGatewayTest extends TestCase
                 ->where('order_id', $order->id)
                 ->count()
         );
+    }
+
+    public function test_create_payment_rejects_completed_transaction_when_order_status_is_stale(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'status' => \App\Enums\OrderStatus::PENDING->value,
+            'payment_status' => 'pending',
+        ]);
+
+        $transaction = Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'amount' => $order->total_amount,
+            'currency' => 'RUB',
+            'payment_method' => 'card',
+            'gateway' => 'tinkoff',
+            'gateway_order_id' => 'already-paid-'.$order->id,
+            'gateway_transaction_id' => 'confirmed-'.$order->id,
+            'status' => TransactionStatus::COMPLETED,
+            'gateway_response' => [
+                'Status' => 'CONFIRMED',
+            ],
+        ]);
+
+        $gateway = new TinkoffGateway([
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        Http::fake();
+
+        try {
+            $gateway->createPayment($order);
+
+            $this->fail(
+                'A second payment must not be created.'
+            );
+        } catch (PaymentException $exception) {
+            $this->assertSame(
+                'Order already has a completed payment',
+                $exception->getMessage()
+            );
+        }
+
+        Http::assertNothingSent();
+
+        $this->assertSame(
+            1,
+            $order->transactions()->count()
+        );
+
+        $this->assertSame(
+            TransactionStatus::COMPLETED,
+            $transaction->fresh()->status
+        );
+
+        $this->assertSame(
+            'pending',
+            $order->fresh()->payment_status
+        );
+    }
+
+    public function test_create_payment_rejects_completed_payment_from_another_gateway(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'status' => OrderStatus::PENDING->value,
+            'payment_status' => 'pending',
+        ]);
+
+        Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'amount' => $order->total_amount,
+            'currency' => 'RUB',
+            'payment_method' => 'card',
+            'gateway' => 'sberbank',
+            'gateway_order_id' => 'sberbank-paid-'.$order->id,
+            'gateway_transaction_id' => 'sberbank-confirmed-'.$order->id,
+            'status' => TransactionStatus::COMPLETED,
+        ]);
+
+        $gateway = new TinkoffGateway([
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        Http::fake();
+
+        try {
+            $gateway->createPayment($order);
+            $this->fail('A second payment must not be created.');
+        } catch (PaymentException $exception) {
+            $this->assertSame(
+                'Order already has a completed payment',
+                $exception->getMessage()
+            );
+        }
+
+        Http::assertNothingSent();
+
+        $this->assertSame(1, $order->transactions()->count());
+    }
+
+    public function test_create_payment_rejects_cancelled_order(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'status' => \App\Enums\OrderStatus::CANCELLED->value,
+            'payment_status' => 'pending',
+        ]);
+
+        $gateway = new TinkoffGateway([
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        Http::fake();
+
+        try {
+            $gateway->createPayment($order);
+            $this->fail(
+                'A cancelled order must not accept a new payment.'
+            );
+        } catch (PaymentException $exception) {
+            $this->assertSame(
+                'Cannot initiate payment for cancelled order',
+                $exception->getMessage()
+            );
+        }
+
+        Http::assertNothingSent();
+
+        $this->assertSame(0, $order->transactions()->count());
+    }
+
+    public function test_create_payment_rejects_active_payment_from_another_gateway(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $gateway = new TinkoffGateway([
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test_terminal',
+            'secret_key' => 'test_secret',
+        ]);
+
+        Http::fake();
+
+        foreach ([
+            TransactionStatus::PENDING,
+            TransactionStatus::PROCESSING,
+        ] as $status) {
+            $order = Order::factory()->create([
+                'customer_id' => $customer->id,
+                'status' => \App\Enums\OrderStatus::PENDING->value,
+                'payment_status' => 'pending',
+            ]);
+
+            $transaction = Transaction::factory()->create([
+                'order_id' => $order->id,
+                'customer_id' => $customer->id,
+                'amount' => $order->total_amount,
+                'currency' => 'RUB',
+                'payment_method' => 'card',
+                'gateway' => 'sberbank',
+                'gateway_order_id' => 'other-bank-'.$order->id,
+                'gateway_transaction_id' => null,
+                'status' => $status,
+                'gateway_response' => null,
+            ]);
+
+            try {
+                $gateway->createPayment($order);
+
+                $this->fail(
+                    'A second gateway must not start payment.'
+                );
+            } catch (PaymentException $exception) {
+                $this->assertSame(
+                    'Order has an active payment with another gateway',
+                    $exception->getMessage()
+                );
+            }
+
+            $this->assertSame(
+                1,
+                $order->transactions()->count()
+            );
+
+            $this->assertSame(
+                $status,
+                $transaction->fresh()->status
+            );
+        }
+
+        Http::assertNothingSent();
     }
 }
