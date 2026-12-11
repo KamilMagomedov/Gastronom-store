@@ -3,6 +3,10 @@
 namespace Tests\Feature;
 
 use App\Enums\TransactionStatus;
+use App\Enums\OrderStatus;
+use App\Services\Payment\Gateways\TinkoffGateway;
+use App\Services\Payment\PaymentManager;
+use Mockery;
 use App\Models\Customer;
 use App\Models\Order;
 use App\Models\Transaction;
@@ -99,5 +103,154 @@ class InspectStaleTinkoffPaymentsTest extends TestCase
         ])
             ->expectsOutput('Minutes must be a positive integer.')
             ->assertFailed();
+    }
+
+    public function test_command_can_inspect_bank_without_modifying_payment(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'status' => OrderStatus::PENDING->value,
+            'payment_status' => 'pending',
+        ]);
+
+        $transaction = Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'gateway' => 'tinkoff',
+            'status' => TransactionStatus::PROCESSING,
+            'amount' => $order->total_amount,
+            'gateway_order_id' => 'stale-bank-check-1',
+            'gateway_transaction_id' => null,
+            'created_at' => now()->subMinutes(20),
+        ]);
+
+        $gateway = Mockery::mock(TinkoffGateway::class);
+
+        $gateway->shouldReceive('isAvailable')
+            ->once()
+            ->andReturn(true);
+
+        $gateway->shouldReceive('checkOrderStatus')
+            ->once()
+            ->with('stale-bank-check-1')
+            ->andReturn([
+                'Success' => true,
+                'OrderId' => 'stale-bank-check-1',
+                'Payments' => [
+                    [
+                        'PaymentId' => 12345,
+                        'Amount' => (int) round(
+                            (float) $order->total_amount * 100
+                        ),
+                        'Status' => 'CONFIRMED',
+                    ],
+                ],
+            ]);
+
+        $manager = Mockery::mock(PaymentManager::class);
+
+        $manager->shouldReceive('resolve')
+            ->once()
+            ->with('tinkoff')
+            ->andReturn($gateway);
+
+        $this->app->instance(PaymentManager::class, $manager);
+
+        $this->artisan('payments:inspect-stale-tinkoff', [
+            '--minutes' => 10,
+            '--check-bank' => true,
+        ])
+            ->expectsOutputToContain(
+                'Bank status: CONFIRMED | Classification: confirmed'
+            )
+            ->assertSuccessful();
+
+        // Bank inspection must never change payment state.
+        $this->assertSame(
+            TransactionStatus::PROCESSING,
+            $transaction->fresh()->status
+        );
+
+        $this->assertNull(
+            $transaction->fresh()->gateway_transaction_id
+        );
+
+        $this->assertSame(
+            'pending',
+            $order->fresh()->payment_status
+        );
+    }
+
+    public function test_bank_inspection_failure_does_not_modify_payment(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'status' => \App\Enums\OrderStatus::PENDING->value,
+            'payment_status' => 'pending',
+        ]);
+
+        $transaction = Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'gateway' => 'tinkoff',
+            'status' => TransactionStatus::PROCESSING,
+            'amount' => $order->total_amount,
+            'gateway_order_id' => 'timeout-inspection-1',
+            'gateway_transaction_id' => null,
+            'created_at' => now()->subMinutes(20),
+        ]);
+
+        $gateway = \Mockery::mock(TinkoffGateway::class);
+
+        $gateway->shouldReceive('isAvailable')
+            ->once()
+            ->andReturn(true);
+
+        $gateway->shouldReceive('checkOrderStatus')
+            ->once()
+            ->with('timeout-inspection-1')
+            ->andThrow(new \RuntimeException('Bank timeout'));
+
+        $manager = \Mockery::mock(PaymentManager::class);
+
+        $manager->shouldReceive('resolve')
+            ->once()
+            ->with('tinkoff')
+            ->andReturn($gateway);
+
+        $this->app->instance(PaymentManager::class, $manager);
+
+        $this->artisan('payments:inspect-stale-tinkoff', [
+            '--minutes' => 10,
+            '--check-bank' => true,
+        ])
+            ->expectsOutputToContain(
+                'Bank inspection failed for transaction #'.$transaction->id
+            )
+            ->assertFailed();
+
+        // Bank errors must not change local payment state.
+        $this->assertSame(
+            TransactionStatus::PROCESSING,
+            $transaction->fresh()->status
+        );
+
+        $this->assertNull(
+            $transaction->fresh()->gateway_transaction_id
+        );
+
+        $this->assertSame(
+            'pending',
+            $order->fresh()->payment_status
+        );
+
+        $this->assertSame(
+            1,
+            $order->transactions()->count()
+        );
     }
 }
