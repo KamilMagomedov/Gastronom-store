@@ -4,8 +4,6 @@ namespace App\Filament\Resources\Orders\Tables;
 
 use Filament\Actions\Action;
 use Filament\Actions\ActionGroup;
-use Filament\Actions\CreateAction;
-use Filament\Actions\DeleteBulkAction;
 use Filament\Actions\EditAction;
 use Filament\Actions\ViewAction;
 use Filament\Tables\Columns\TextColumn;
@@ -215,11 +213,7 @@ class OrdersTable
                         )),
                 ]),
             ])
-            ->bulkActions([
-                DeleteBulkAction::make(),
-            ])
-            ->emptyStateActions([
-                CreateAction::make(),
-            ]);
+            ->bulkActions([])
+            ->emptyStateActions([]);
     }
 }

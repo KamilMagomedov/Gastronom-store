@@ -29,14 +29,18 @@ class OrderForm
                                     ->searchable()
                                     ->preload()
                                     ->required()
-                                    ->label('Клиент'),
+                                    ->label('Клиент')
+                                    ->disabledOn('edit')
+                                    ->dehydrated(false),
 
                                 Select::make('status')
                                     ->options(fn (): array => collect(\App\Enums\OrderStatus::cases())->mapWithKeys(fn ($case) => [$case->value => $case->getLabel()])->toArray())
                                     ->required()
                                     ->default(OrderStatus::PENDING->value)
                                     ->disabledOn('edit')
-                                    ->label('Статус заказа'),
+                                    ->label('Статус заказа')
+                                    ->disabledOn('edit')
+                                    ->dehydrated(false),
 
                                 Select::make('payment_status')
                                     ->options(fn (): array => collect(\App\Enums\PaymentStatus::cases())->mapWithKeys(fn ($case) => [$case->value => $case->getLabel()])->toArray())
@@ -48,7 +52,9 @@ class OrderForm
 
                                 Select::make('payment_method_id')
                                     ->options(fn (): array => \App\Models\PaymentMethod::getOptions())
-                                    ->label('Способ оплаты'),
+                                    ->label('Способ оплаты')
+                                    ->disabledOn('edit')
+                                    ->dehydrated(false),
                             ])
                             ->columns(1),
 
@@ -57,19 +63,25 @@ class OrderForm
                                 TextInput::make('subtotal')
                                     ->numeric()
                                     ->prefix('₽')
-                                    ->label('Подытог'),
+                                    ->label('Подытог')
+                                    ->disabled()
+                                    ->dehydrated(false),
 
                                 TextInput::make('shipping_amount')
                                     ->numeric()
                                     ->prefix('₽')
                                     ->default(0)
-                                    ->label('Стоимость доставки'),
+                                    ->label('Стоимость доставки')
+                                    ->disabled()
+                                    ->dehydrated(false),
 
                                 TextInput::make('total_amount')
                                     ->numeric()
                                     ->prefix('₽')
                                     ->required()
-                                    ->label('Итого'),
+                                    ->label('Итого')
+                                    ->disabled()
+                                    ->dehydrated(false),
                             ])
                             ->columns(1),
 
@@ -77,12 +89,16 @@ class OrderForm
                             ->schema([
                                 Select::make('delivery_method_id')
                                     ->options(fn (): array => \App\Models\DeliveryMethod::getOptions())
-                                    ->label('Способ доставки'),
+                                    ->label('Способ доставки')
+                                    ->disabledOn('edit')
+                                    ->dehydrated(false),
 
                                 TextInput::make('delivery_cost')
                                     ->numeric()
                                     ->prefix('₽')
-                                    ->label('Стоимость доставки'),
+                                    ->label('Стоимость доставки')
+                                    ->disabled()
+                                    ->dehydrated(false),
 
                                 TextInput::make('delivery_phone')
                                     ->tel()

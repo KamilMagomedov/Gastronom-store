@@ -3,10 +3,6 @@
 namespace App\Filament\Resources\Orders\RelationManagers;
 
 use App\Models\Product;
-use Filament\Actions\CreateAction;
-use Filament\Actions\DeleteAction;
-use Filament\Actions\DeleteBulkAction;
-use Filament\Actions\EditAction;
 use Filament\Forms;
 use Filament\Resources\RelationManagers\RelationManager;
 use Filament\Schemas\Schema;
@@ -114,38 +110,8 @@ class OrderItemsRelationManager extends RelationManager
             ->filters([
                 //
             ])
-            ->headerActions([
-                CreateAction::make()
-                    ->label('Добавить товар')
-                    ->mutateFormDataUsing(function (array $data): array {
-                        if (isset($data['product_id'])) {
-                            $product = Product::find($data['product_id']);
-                            if ($product) {
-                                $data['product_name'] = $product->name;
-                                $data['product_sku'] = $product->sku;
-                            }
-                        }
-
-                        // Расчет total_price
-                        if (isset($data['quantity']) && isset($data['unit_price'])) {
-                            $data['total_price'] = $data['quantity'] * $data['unit_price'];
-                        }
-
-                        return $data;
-                    })
-                    ->after(function () {
-                        $order = $this->getOwnerRecord();
-                        if ($order) {
-                            $order->recalculateTotals();
-                        }
-                    }),
-            ])
-            ->actions([
-                EditAction::make(),
-                DeleteAction::make(),
-            ])
-            ->bulkActions([
-                DeleteBulkAction::make(),
-            ]);
+            ->headerActions([])
+            ->actions([])
+            ->bulkActions([]);
     }
 }

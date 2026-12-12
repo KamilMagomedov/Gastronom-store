@@ -11,9 +11,7 @@ class ListOrders extends ListRecords
 
     protected function getHeaderActions(): array
     {
-        return [
-            \Filament\Actions\CreateAction::make(),
-        ];
+        return [];
     }
 
     public function getTitle(): string
