@@ -23,7 +23,7 @@ class ProductFactory extends Factory
 
         return [
             'name' => ucfirst($name),
-            'slug' => str()->slug($name),
+            'slug' => str()->slug($name) . '-' . fake()->unique()->numerify('########'),
             'description' => fake()->paragraphs(2, true),
             'price' => $price,
             'old_price' => $hasDiscount ? fake()->randomFloat(2, $price + 10, $price + 100) : null,
