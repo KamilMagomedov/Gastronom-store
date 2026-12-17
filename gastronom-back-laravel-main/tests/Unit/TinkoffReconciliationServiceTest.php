@@ -1856,4 +1856,212 @@ class TinkoffReconciliationServiceTest extends TestCase
 
         $this->assertSame(2, $order->transactions()->count());
     }
+
+    public function test_confirm_from_bank_completes_verified_pending_payment(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'status' => OrderStatus::PENDING->value,
+            'payment_status' => PaymentStatus::PENDING->value,
+        ]);
+
+        // Fix the amount without triggering Order model events.
+        Order::query()
+            ->whereKey($order->id)
+            ->update([
+                'total_amount' => '1000.00',
+                'payment_status' => PaymentStatus::PENDING->value,
+            ]);
+
+        $transaction = Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'gateway' => 'tinkoff',
+            'gateway_order_id' => 'attempt-pending-123',
+            'gateway_transaction_id' => '123456',
+            'amount' => '1000.00',
+            'status' => TransactionStatus::PENDING,
+        ]);
+
+        $gateway = Mockery::mock(TinkoffGateway::class);
+
+        $gateway->shouldReceive('checkOrderStatus')
+            ->once()
+            ->with('attempt-pending-123')
+            ->andReturn([
+                'Success' => true,
+                'OrderId' => 'attempt-pending-123',
+                'Payments' => [
+                    [
+                        'PaymentId' => 123456,
+                        'Amount' => 100000,
+                        'Status' => 'CONFIRMED',
+                        'Success' => true,
+                    ],
+                ],
+            ]);
+
+        $service = new TinkoffReconciliationService();
+
+        $result = $service->confirmFromBank(
+            $transaction,
+            $gateway
+        );
+
+        $this->assertSame(
+            TransactionStatus::COMPLETED,
+            $result->status
+        );
+
+        $this->assertSame(
+            PaymentStatus::PAID->value,
+            $order->fresh()->getRawOriginal('payment_status')
+        );
+    }
+
+    public function test_confirm_from_bank_keeps_authorized_pending_transaction_unpaid(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'status' => OrderStatus::PENDING->value,
+            'payment_status' => PaymentStatus::PENDING->value,
+        ]);
+
+        $transaction = Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'gateway' => 'tinkoff',
+            'gateway_order_id' => 'pending-authorized-123',
+            'gateway_transaction_id' => null,
+            'amount' => $order->total_amount,
+            'status' => TransactionStatus::PENDING,
+            'processed_at' => null,
+        ]);
+
+        $gateway = Mockery::mock(TinkoffGateway::class);
+
+        $gateway->shouldReceive('checkOrderStatus')
+            ->once()
+            ->with('pending-authorized-123')
+            ->andReturn([
+                'Success' => true,
+                'OrderId' => 'pending-authorized-123',
+                'Payments' => [[
+                    'PaymentId' => 123456,
+                    'Amount' => (int) round(
+                        (float) $order->total_amount * 100
+                    ),
+                    'Status' => 'AUTHORIZED',
+                ]],
+            ]);
+
+        $result = (new TinkoffReconciliationService())
+            ->confirmFromBank($transaction, $gateway);
+
+        $this->assertSame(
+            TransactionStatus::PENDING,
+            $result->status
+        );
+
+        $this->assertNull(
+            $transaction->fresh()->gateway_transaction_id
+        );
+
+        $this->assertNull(
+            $transaction->fresh()->processed_at
+        );
+
+        $this->assertSame(
+            PaymentStatus::PENDING->value,
+            $order->fresh()->getRawOriginal('payment_status')
+        );
+    }
+
+    public function test_confirm_from_bank_rejects_status_change_after_inspection(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $order = Order::factory()->create([
+            'customer_id' => $customer->id,
+            'status' => OrderStatus::PENDING->value,
+            'payment_status' => PaymentStatus::PENDING->value,
+        ]);
+
+        $transaction = Transaction::factory()->create([
+            'order_id' => $order->id,
+            'customer_id' => $customer->id,
+            'gateway' => 'tinkoff',
+            'gateway_order_id' => 'pending-race-123',
+            'gateway_transaction_id' => null,
+            'amount' => $order->total_amount,
+            'status' => TransactionStatus::PENDING,
+            'processed_at' => null,
+        ]);
+
+        $gateway = Mockery::mock(TinkoffGateway::class);
+
+        $gateway->shouldReceive('checkOrderStatus')
+            ->once()
+            ->with('pending-race-123')
+            ->andReturn([
+                'Success' => true,
+                'OrderId' => 'pending-race-123',
+                'Payments' => [[
+                    'PaymentId' => 123456,
+                    'Amount' => (int) round(
+                        (float) $order->total_amount * 100
+                    ),
+                    'Status' => 'CONFIRMED',
+                ]],
+            ]);
+
+        // Simulate a status change after bank verification,
+        // but before confirmFromBank locks the transaction.
+        $service = new class extends TinkoffReconciliationService {
+            public function inspectSummary(
+                Transaction $transaction,
+                TinkoffGateway $gateway
+            ): array {
+                $summary = parent::inspectSummary(
+                    $transaction,
+                    $gateway
+                );
+
+                Transaction::query()
+                    ->whereKey($transaction->id)
+                    ->update([
+                        'status' => TransactionStatus::PROCESSING->value,
+                    ]);
+
+                return $summary;
+            }
+        };
+
+        try {
+            $service->confirmFromBank($transaction, $gateway);
+
+            $this->fail(
+                'Status change after inspection must prevent confirmation.'
+            );
+        } catch (PaymentException $exception) {
+            $this->assertSame(
+                'Transaction changed during reconciliation',
+                $exception->getMessage()
+            );
+        }
+
+        $this->assertSame(
+            TransactionStatus::PROCESSING,
+            $transaction->fresh()->status
+        );
+
+        $this->assertSame(
+            PaymentStatus::PENDING->value,
+            $order->fresh()->getRawOriginal('payment_status')
+        );
+    }
 }

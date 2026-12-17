@@ -22,7 +22,14 @@ class TinkoffReconciliationService
         if (
             ! $current
             || $current->gateway !== 'tinkoff'
-            || $current->status !== TransactionStatus::PROCESSING
+            || ! in_array(
+                $current->status,
+                [
+                    TransactionStatus::PROCESSING,
+                    TransactionStatus::PENDING,
+                ],
+                true
+            )
         ) {
             throw new PaymentException(
                 'Transaction is not eligible for reconciliation'
@@ -201,7 +208,14 @@ class TinkoffReconciliationService
 
     if (
         ! $current
-        || $current->status !== TransactionStatus::PROCESSING
+        || ! in_array(
+            $current->status,
+            [
+                TransactionStatus::PROCESSING,
+                TransactionStatus::PENDING,
+            ],
+            true
+        )
         || $current->status !== $initial->status
         || $current->gateway !== $initial->gateway
         || $current->gateway_order_id !== $initial->gateway_order_id
@@ -304,7 +318,15 @@ class TinkoffReconciliationService
 
             if (
                 ! $current
-                || $current->status !== TransactionStatus::PROCESSING
+                || ! in_array(
+                    $current->status,
+                    [
+                        TransactionStatus::PROCESSING,
+                        TransactionStatus::PENDING,
+                    ],
+                    true
+                )
+                || $current->status !== $before->status
                 || $current->gateway !== 'tinkoff'
                 || $current->gateway !== $before->gateway
                 || $current->gateway_order_id !== $before->gateway_order_id

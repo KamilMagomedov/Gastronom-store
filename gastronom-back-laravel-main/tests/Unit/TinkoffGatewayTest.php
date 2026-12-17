@@ -307,6 +307,7 @@ class TinkoffGatewayTest extends TestCase
 
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
+            'status' => OrderStatus::PENDING->value,
             'payment_status' => 'pending',
         ]);
 
