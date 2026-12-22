@@ -7,6 +7,7 @@ use App\Enums\TransactionStatus;
 use App\Models\Order;
 use App\Models\Transaction;
 use App\Services\Payment\Contracts\PaymentGateway;
+use App\Services\Payment\Exceptions\PaymentException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -97,49 +98,7 @@ abstract class BaseAcquirerGateway implements PaymentGateway
 
     public function handleWebhook(array $payload): Transaction
     {
-        $event = $payload['event'] ?? '';
-        $object = $payload['object'] ?? $payload;
-
-        $gatewayTransactionId = $object['id'] ?? '';
-        $metadata = $object['metadata'] ?? [];
-        $orderId = $metadata['order_id'] ?? null;
-
-        if (! $orderId) {
-            throw new \RuntimeException('Order ID not found in webhook metadata');
-        }
-
-        $transaction = Transaction::query()
-            ->where('gateway_transaction_id', $gatewayTransactionId)
-            ->where('order_id', $orderId)
-            ->first();
-
-        if (! $transaction) {
-            $order = \App\Models\Order::findOrFail($orderId);
-
-            $transaction = $order->transactions()->create([
-                'customer_id' => $order->customer_id,
-                'amount' => $object['amount']['value'] ?? $order->total_amount,
-                'currency' => $object['amount']['currency'] ?? 'RUB',
-                'payment_method' => 'card',
-                'gateway' => $this->getGatewayName(),
-                'gateway_transaction_id' => $gatewayTransactionId,
-                'status' => \App\Enums\TransactionStatus::PENDING,
-                'gateway_response' => $payload,
-            ]);
-        }
-
-        $transaction->update(['gateway_response' => $payload]);
-
-        return $this->processWebhookEvent($transaction, $event, $object);
-    }
-
-    protected function processWebhookEvent(Transaction $transaction, string $event, array $object): Transaction
-    {
-        return match ($event) {
-            'payment.succeeded' => $this->markAsCompleted($transaction),
-            'payment.canceled' => $this->markAsFailed($transaction, $object['cancellation_details']['reason'] ?? 'Payment cancelled'),
-            default => $transaction,
-        };
+        throw new PaymentException('Webhook verification is not implemented for this gateway');
     }
 
     protected function markAsCompleted(Transaction $transaction): Transaction

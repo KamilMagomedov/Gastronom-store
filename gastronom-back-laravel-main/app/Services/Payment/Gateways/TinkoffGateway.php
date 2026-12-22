@@ -356,6 +356,12 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
 
     private function isValidNotificationToken(array $payload): bool
     {
+        $secretKey = $this->config['secret_key'] ?? null;
+
+        if (! is_string($secretKey) || trim($secretKey) === '') {
+            return false;
+        }
+
         $receivedToken = $payload['Token'] ?? null;
 
         if (! is_string($receivedToken) || $receivedToken === '') {

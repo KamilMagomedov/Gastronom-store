@@ -10,6 +10,7 @@ use App\Models\DeliveryMethod;
 use App\Models\Order;
 use App\Models\PaymentMethod;
 use App\Models\Product;
+use App\Models\Transaction;
 use App\Notifications\OrderCreatedNotification;
 use App\Services\Payment\PaymentManager;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -17,6 +18,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Notification;
 use Laravel\Sanctum\Sanctum;
 use Mockery;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class PaymentControllerTest extends TestCase
@@ -143,97 +145,132 @@ class PaymentControllerTest extends TestCase
         );
     }
 
-    public function test_webhook_handles_payment_succeeded(): void
+    public static function unverifiedGatewayEvents(): iterable
     {
-        $customer = Customer::factory()->create();
-        $paymentMethod = PaymentMethod::factory()->online()->create();
-        $order = Order::factory()->create([
-            'customer_id' => $customer->id,
-            'payment_method_id' => $paymentMethod->id,
-            'payment_status' => 'pending',
-        ]);
-
-        $payload = [
-            'gateway' => 'sberbank',
-            'event' => 'payment.succeeded',
-            'object' => [
-                'id' => 'test-txn-id-'.$order->id,
-                'amount' => [
-                    'value' => (string) $order->total_amount,
-                    'currency' => 'RUB',
-                ],
-                'metadata' => [
-                    'order_id' => (string) $order->id,
-                    'customer_id' => (string) $customer->id,
-                ],
-            ],
-        ];
-
-        $response = $this->postJson(
-            route('api.payments.webhook', ['gateway' => 'sberbank']),
-            $payload
-        );
-
-        $response->assertStatus(200);
-
-        $this->assertDatabaseHas('transactions', [
-            'order_id' => $order->id,
-            'gateway_transaction_id' => 'test-txn-id-'.$order->id,
-            'status' => 'completed',
-        ]);
-
-        $this->assertDatabaseHas('orders', [
-            'id' => $order->id,
-            'payment_status' => 'paid',
-        ]);
+        foreach (['sberbank', 'vtb', 'alfa', 'psb', 'gazprom'] as $gateway) {
+            yield "$gateway success" => [$gateway, 'payment.succeeded'];
+            yield "$gateway cancellation" => [$gateway, 'payment.canceled'];
+        }
     }
 
-    public function test_webhook_handles_payment_canceled(): void
-    {
-        $customer = Customer::factory()->create();
-        $paymentMethod = PaymentMethod::factory()->online()->create();
+    #[DataProvider('unverifiedGatewayEvents')]
+    public function test_unsigned_webhook_cannot_create_a_transaction_or_change_an_order(
+        string $gateway,
+        string $event
+    ): void {
+        $acquirer = Acquirer::factory()->create(['code' => $gateway, 'is_active' => true]);
+        $method = PaymentMethod::factory()->for($acquirer)->create(['gateway' => $gateway]);
         $order = Order::factory()->create([
-            'customer_id' => $customer->id,
-            'payment_method_id' => $paymentMethod->id,
+            'payment_method_id' => $method->id,
+            'status' => 'pending',
+            'payment_status' => 'pending',
+        ]);
+
+        $response = $this->postJson(route('api.payments.webhook', ['gateway' => $gateway]), [
+            'gateway' => $gateway,
+            'event' => $event,
+            'object' => [
+                'id' => 'test-txn-'.$order->id,
+                'amount' => ['value' => $order->total_amount, 'currency' => 'RUB'],
+                'metadata' => [
+                    'order_id' => (string) $order->id,
+                    'customer_id' => (string) $order->customer_id,
+                ],
+            ],
+        ]);
+
+        $this->assertSame('pending', $order->fresh()->payment_status);
+        $this->assertDatabaseMissing('transactions', ['order_id' => $order->id]);
+        $response->assertBadRequest()->assertContent('ERROR');
+    }
+
+    public static function existingPaymentEvents(): iterable
+    {
+        yield 'cross-gateway confirmation' => ['tinkoff', 'payment.succeeded'];
+        yield 'same-gateway confirmation' => ['sberbank', 'payment.succeeded'];
+        yield 'same-gateway cancellation' => ['sberbank', 'payment.canceled'];
+    }
+
+    #[DataProvider('existingPaymentEvents')]
+    public function test_unsigned_webhook_cannot_mutate_an_existing_payment(string $gateway, string $event): void
+    {
+        $sberbank = Acquirer::factory()->sberbank()->create();
+        $method = $gateway === 'tinkoff'
+            ? PaymentMethod::factory()->sbp()->create()
+            : PaymentMethod::factory()->for($sberbank)->create(['gateway' => 'sberbank']);
+        $order = Order::factory()->create([
+            'payment_method_id' => $method->id,
+            'status' => 'pending',
+            'payment_status' => 'pending',
+        ]);
+        $transaction = Transaction::factory()->pending()->create([
+            'order_id' => $order->id,
+            'customer_id' => $order->customer_id,
+            'payment_method' => 'card',
+            'gateway' => $gateway,
+            'gateway_order_id' => 'attempt-1',
+            'gateway_transaction_id' => '123456',
+            'amount' => $order->total_amount,
+        ]);
+        $before = $transaction->fresh()->getAttributes();
+
+        $response = $this->postJson(route('api.payments.webhook', ['gateway' => 'sberbank']), [
+            'event' => $event,
+            'object' => [
+                'id' => $transaction->gateway_transaction_id,
+                'metadata' => ['order_id' => $order->id],
+            ],
+        ]);
+
+        $this->assertSame($before, $transaction->fresh()->getAttributes());
+        $this->assertSame(1, $order->transactions()->count());
+        $this->assertSame('pending', $order->fresh()->payment_status);
+        $response->assertBadRequest()->assertContent('ERROR');
+    }
+
+    public static function invalidTinkoffSignatures(): iterable
+    {
+        yield 'missing server secret' => [null, ''];
+        yield 'empty server secret' => ['', ''];
+        yield 'blank server secret' => ['   ', '   '];
+        yield 'missing token' => ['test-secret', null];
+        yield 'wrong token' => ['test-secret', 'wrong-secret'];
+    }
+
+    #[DataProvider('invalidTinkoffSignatures')]
+    public function test_tinkoff_webhook_requires_a_valid_signature(
+        ?string $configuredSecret,
+        ?string $signingSecret
+    ): void {
+        $method = PaymentMethod::factory()->sbp()->create();
+        $this->configureTinkoffForTest($method->acquirer);
+        config()->set('services.tinkoff.secret_key', $configuredSecret);
+        $order = Order::factory()->create([
+            'payment_method_id' => $method->id,
+            'status' => 'pending',
             'payment_status' => 'pending',
         ]);
 
         $payload = [
-            'gateway' => 'sberbank',
-            'event' => 'payment.canceled',
-            'object' => [
-                'id' => 'test-txn-canceled-'.$order->id,
-                'amount' => [
-                    'value' => (string) $order->total_amount,
-                    'currency' => 'RUB',
-                ],
-                'metadata' => [
-                    'order_id' => (string) $order->id,
-                    'customer_id' => (string) $customer->id,
-                ],
-                'cancellation_details' => [
-                    'reason' => 'payment_timeout',
-                ],
-            ],
+            'TerminalKey' => config('services.tinkoff.terminal_key'),
+            'OrderId' => (string) $order->id,
+            'PaymentId' => '123456',
+            'Amount' => (int) round((float) $order->total_amount * 100),
+            'Status' => 'CONFIRMED',
+            'Success' => true,
+            'ErrorCode' => '0',
         ];
+        if ($signingSecret !== null) {
+            $tokenData = $payload + ['Password' => $signingSecret];
+            ksort($tokenData);
+            $payload['Token'] = hash('sha256', implode('', $tokenData));
+        }
 
-        $response = $this->postJson(
-            route('api.payments.webhook', ['gateway' => 'sberbank']),
-            $payload
-        );
+        $response = $this->postJson(route('api.payments.webhook', ['gateway' => 'tinkoff']), $payload);
 
-        $response->assertStatus(200);
-
-        $this->assertDatabaseHas('transactions', [
-            'order_id' => $order->id,
-            'gateway_transaction_id' => 'test-txn-canceled-'.$order->id,
-            'status' => 'failed',
-        ]);
-
-        $this->assertDatabaseHas('orders', [
-            'id' => $order->id,
-            'payment_status' => 'failed',
-        ]);
+        $this->assertSame('pending', $order->fresh()->payment_status);
+        $this->assertDatabaseMissing('transactions', ['order_id' => $order->id]);
+        $response->assertBadRequest()->assertContent('ERROR');
     }
 
     public function test_callback_returns_order_status(): void
