@@ -8,6 +8,7 @@ use App\Models\CartItem;
 use App\Models\Customer;
 use App\Models\DeliveryMethod;
 use App\Models\Order;
+use App\Models\OrderItem;
 use App\Models\PaymentMethod;
 use App\Models\Product;
 use App\Models\Transaction;
@@ -484,6 +485,68 @@ class PaymentControllerTest extends TestCase
             'order_id' => $order->id,
             'gateway_transaction_id' => $paymentId,
         ]);
+    }
+
+    public function test_confirmed_tinkoff_webhook_preserves_order_financial_totals(): void
+    {
+        $this->assertWebhookPreservesTotals();
+    }
+
+    public function test_duplicate_confirmed_webhook_preserves_order_financial_totals(): void
+    {
+        $this->assertWebhookPreservesTotals(repeat: true);
+    }
+
+    private function assertWebhookPreservesTotals(bool $repeat = false): void
+    {
+        $method = PaymentMethod::factory()->sbp()->create();
+        $this->configureTinkoffForTest($method->acquirer);
+        $order = Order::factory()->create([
+            'payment_method_id' => $method->id,
+            'status' => 'pending',
+            'payment_status' => 'pending',
+            'shipping_amount' => '25.25',
+            'delivery_cost' => '74.75',
+        ]);
+        OrderItem::factory()->for($order)->create(['quantity' => 2, 'unit_price' => '300.00']);
+
+        // The amount sent to the bank differs from the current item total.
+        $order->updateQuietly(['subtotal' => '900.00', 'total_amount' => '1000.00']);
+        $totals = $order->refresh()->only(['subtotal', 'shipping_amount', 'delivery_cost', 'total_amount']);
+        $transaction = Transaction::factory()->pending()->create([
+            'order_id' => $order->id,
+            'customer_id' => $order->customer_id,
+            'gateway' => 'tinkoff',
+            'payment_method' => 'card',
+            'amount' => '1000.00',
+            'gateway_order_id' => 'attempt-totals',
+            'gateway_transaction_id' => '123456',
+        ]);
+        $payload = [
+            'TerminalKey' => config('services.tinkoff.terminal_key'),
+            'OrderId' => $transaction->gateway_order_id,
+            'PaymentId' => $transaction->gateway_transaction_id,
+            'Success' => true,
+            'Status' => 'CONFIRMED',
+            'ErrorCode' => '0',
+            'Amount' => 100000,
+        ];
+        $tokenData = $payload + ['Password' => config('services.tinkoff.secret_key')];
+        ksort($tokenData);
+        $payload['Token'] = hash('sha256', implode('', $tokenData));
+
+        $url = route('api.payments.webhook', ['gateway' => 'tinkoff']);
+        $this->postJson($url, $payload)->assertOk()->assertContent('OK');
+        if ($repeat) {
+            $this->postJson($url, $payload)->assertOk()->assertContent('OK');
+        }
+
+        $this->assertSame('paid', $order->refresh()->payment_status);
+        $this->assertTrue($transaction->refresh()->isCompleted());
+        $this->assertNotNull($transaction->processed_at);
+        $this->assertSame(1, $order->transactions()->count());
+        $this->assertSame('1000.00', $transaction->amount);
+        $this->assertSame($totals, $order->only(array_keys($totals)));
     }
 
     public function test_duplicate_tinkoff_confirmed_webhook_is_idempotent(): void

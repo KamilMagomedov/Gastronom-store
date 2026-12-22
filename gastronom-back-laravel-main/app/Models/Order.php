@@ -64,6 +64,11 @@ class Order extends Model
         });
 
         static::saved(function (Order $order) {
+            // Payment confirmation must preserve the amount verified by the bank.
+            if ($order->wasChanged('payment_status') && $order->payment_status === PaymentStatus::PAID->value) {
+                return;
+            }
+
             $order->recalculateTotals();
         });
     }

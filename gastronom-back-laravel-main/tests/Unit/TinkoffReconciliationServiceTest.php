@@ -7,6 +7,7 @@ use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
 use App\Models\Customer;
 use App\Models\Order;
+use App\Models\OrderItem;
 use App\Models\Transaction;
 use App\Services\Payment\Exceptions\PaymentException;
 use App\Services\Payment\Gateways\TinkoffGateway;
@@ -1513,6 +1514,68 @@ class TinkoffReconciliationServiceTest extends TestCase
         );
 
         $service->inspectSummary($transaction, $gateway);
+    }
+
+    public function test_confirm_from_bank_preserves_pending_order_financial_totals(): void
+    {
+        $this->assertReconciliationPreservesTotals(TransactionStatus::PENDING);
+    }
+
+    public function test_confirm_from_bank_preserves_processing_order_financial_totals(): void
+    {
+        $this->assertReconciliationPreservesTotals(TransactionStatus::PROCESSING);
+    }
+
+    public function test_repeated_bank_confirmation_preserves_order_financial_totals(): void
+    {
+        $this->assertReconciliationPreservesTotals(TransactionStatus::PENDING, repeat: true);
+    }
+
+    private function assertReconciliationPreservesTotals(TransactionStatus $status, bool $repeat = false): void
+    {
+        $order = Order::factory()->create([
+            'status' => OrderStatus::PENDING->value,
+            'payment_status' => PaymentStatus::PENDING->value,
+            'shipping_amount' => '25.25',
+            'delivery_cost' => '74.75',
+        ]);
+        OrderItem::factory()->for($order)->create(['quantity' => 2, 'unit_price' => '300.00']);
+
+        // The amount sent to the bank differs from the current item total.
+        $order->updateQuietly(['subtotal' => '900.00', 'total_amount' => '1000.00']);
+        $totals = $order->refresh()->only(['subtotal', 'shipping_amount', 'delivery_cost', 'total_amount']);
+        $transaction = Transaction::factory()->pending()->create([
+            'order_id' => $order->id,
+            'customer_id' => $order->customer_id,
+            'gateway' => 'tinkoff',
+            'payment_method' => 'card',
+            'status' => $status,
+            'amount' => '1000.00',
+            'gateway_order_id' => 'attempt-totals',
+            'gateway_transaction_id' => $status === TransactionStatus::PENDING ? '123456' : null,
+        ]);
+
+        $gateway = Mockery::mock(TinkoffGateway::class);
+        $gateway->shouldReceive('checkOrderStatus')->once()
+            ->with($transaction->gateway_order_id)
+            ->andReturn([
+                'Success' => true,
+                'OrderId' => $transaction->gateway_order_id,
+                'Payments' => [['PaymentId' => 123456, 'Amount' => 100000, 'Status' => 'CONFIRMED']],
+            ]);
+
+        $service = new TinkoffReconciliationService;
+        $service->confirmFromBank($transaction, $gateway);
+        if ($repeat) {
+            $service->confirmFromBank($transaction, $gateway);
+        }
+
+        $this->assertSame(PaymentStatus::PAID->value, $order->refresh()->payment_status);
+        $this->assertSame(TransactionStatus::COMPLETED, $transaction->refresh()->status);
+        $this->assertNotNull($transaction->processed_at);
+        $this->assertSame(1, $order->transactions()->count());
+        $this->assertSame('1000.00', $transaction->amount);
+        $this->assertSame($totals, $order->only(array_keys($totals)));
     }
 
     public function test_confirm_from_bank_completes_verified_payment(): void
