@@ -7,12 +7,15 @@ use App\Enums\TransactionStatus;
 use App\Models\Order;
 use App\Models\PaymentMethod;
 use App\Models\Transaction;
+use App\Services\Payment\Exceptions\PaymentException;
+use App\Services\Payment\Gateways\TinkoffGateway;
 use App\Services\PaymentService;
 use DomainException;
 use Illuminate\Database\Connection;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -110,6 +113,50 @@ class OrderPaymentConcurrencyTest extends TestCase
             }
         });
         $this->assertSame('paid', $order->fresh()->payment_status);
+    }
+
+    public static function concurrentChanges(): array
+    {
+        return [
+            'amount changed' => [['amount' => '19.98'], 'Payment amount mismatch'],
+            'payment completed' => [['status' => 'completed'], 'Order already has a completed payment'],
+        ];
+    }
+
+    #[DataProvider('concurrentChanges')]
+    public function test_init_rechecks_the_pending_attempt_after_a_concurrent_change(array $changes, string $message): void
+    {
+        Http::fake();
+        $gateway = new TinkoffGateway([
+            'api_url' => 'https://rest-api-test.tinkoff.ru/v2',
+            'terminal_key' => 'test-terminal',
+            'secret_key' => 'test-password',
+        ]);
+        $order = $this->order();
+        $order->updateQuietly(['total_amount' => '19.99']);
+        $attempt = $this->attempt($order);
+        $attempt->update(['gateway_response' => ['PaymentURL' => 'https://example.test/pay']]);
+
+        DB::transaction(function () use ($order, $attempt, $gateway, $changes, $message): void {
+            $this->assertTrue($attempt->fresh()->isPending());
+            $this->peer->transaction(function () use ($order, $attempt, $changes): void {
+                Order::on('peer')->lockForUpdate()->findOrFail($order->id);
+                Transaction::on('peer')->lockForUpdate()->findOrFail($attempt->id)->update($changes);
+            });
+
+            $this->assertSame('19.99', $attempt->fresh()->amount);
+            $this->assertTrue($attempt->fresh()->isPending());
+            try {
+                $gateway->createPayment($order);
+                $this->fail('The old payment link must not be returned.');
+            } catch (PaymentException $exception) {
+                $this->assertSame($message, $exception->getMessage());
+            }
+        });
+
+        Http::assertNothingSent();
+        $this->assertSame(1, $order->transactions()->count());
+        $this->assertDatabaseHas('transactions', ['id' => $attempt->id] + $changes);
     }
 
     private function order(): Order

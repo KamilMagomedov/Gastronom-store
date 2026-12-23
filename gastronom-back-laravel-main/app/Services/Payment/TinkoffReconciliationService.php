@@ -42,6 +42,8 @@ class TinkoffReconciliationService
             );
         }
 
+        $expectedAmount = RubleAmountConverter::toKopecks($current->amount);
+
         $response = $gateway->checkOrderStatus(
             (string) $current->gateway_order_id
         );
@@ -82,19 +84,6 @@ class TinkoffReconciliationService
                 'Ambiguous bank payments'
             );
         }
-
-        // Convert the decimal transaction amount to kopecks.
-        $amount = (string) $current->amount;
-
-        if (! preg_match('/^\d+\.\d{2}$/', $amount)) {
-            throw new PaymentException(
-                'Invalid transaction amount'
-            );
-        }
-
-        [$rubles, $kopecks] = explode('.', $amount);
-
-        $expectedAmount = ((int) $rubles * 100) + (int) $kopecks;
 
         $matchingPayments = [];
 

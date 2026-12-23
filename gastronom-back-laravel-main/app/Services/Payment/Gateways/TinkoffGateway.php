@@ -2,6 +2,7 @@
 
 namespace App\Services\Payment\Gateways;
 
+use App\Enums\Currency;
 use App\Enums\PaymentStatus;
 use App\Enums\TransactionStatus;
 use App\Enums\OrderStatus;
@@ -9,6 +10,7 @@ use App\Models\Order;
 use App\Models\Transaction;
 use App\Services\Payment\Contracts\PaymentGateway;
 use App\Services\Payment\Exceptions\PaymentException;
+use App\Services\Payment\RubleAmountConverter;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -118,12 +120,12 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                 );
             }
 
-            // A confirmed payment must block another initialization,
-            // even if the order's payment_status is stale.
+            // All three checks need current reads, even inside a repeatable-read transaction.
             $hasCompletedPayment = Transaction::query()
                 ->where('order_id', $lockedOrder->id)
                 ->where('status', TransactionStatus::COMPLETED->value)
-                ->exists();
+                ->lockForUpdate()
+                ->first(['id']) !== null;
 
             if ($hasCompletedPayment) {
                 throw new PaymentException(
@@ -140,12 +142,13 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                     TransactionStatus::PENDING->value,
                     TransactionStatus::PROCESSING->value,
                 ])
-                ->exists();
+                ->lockForUpdate()
+                ->first(['id']) !== null;
 
             if ($hasOtherActivePayment) {
-            throw new PaymentException(
-                'Order has an active payment with another gateway'
-            );
+                throw new PaymentException(
+                    'Order has an active payment with another gateway'
+                );
             }
 
             $existingTransaction = Transaction::query()
@@ -156,16 +159,18 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                     TransactionStatus::PROCESSING->value,
                 ])
                 ->latest('id')
+                ->lockForUpdate()
                 ->first();
 
-            if ($existingTransaction) {
+            if ($existingTransaction?->status === TransactionStatus::PROCESSING) {
                 return [
                     'transaction' => $existingTransaction,
                     'created' => false,
                 ];
             }
 
-            $transaction = Transaction::query()->create([
+            $orderAmount = RubleAmountConverter::toKopecks($lockedOrder->total_amount);
+            $transaction = $existingTransaction ?? Transaction::query()->create([
                 'order_id' => $lockedOrder->id,
                 'customer_id' => $lockedOrder->customer_id,
                 'amount' => $lockedOrder->total_amount,
@@ -176,11 +181,18 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                 'gateway_transaction_id' => null,
                 'status' => TransactionStatus::PROCESSING,
                 'gateway_response' => null,
-            ]);
+            ])->refresh();
+
+            $amountInKopecks = RubleAmountConverter::toKopecks($transaction->amount);
+            if ($transaction->currency !== Currency::RUB || $amountInKopecks !== $orderAmount) {
+                throw new PaymentException('Payment amount mismatch');
+            }
 
             return [
                 'transaction' => $transaction,
-                'created' => true,
+                'created' => $existingTransaction === null,
+                'order' => $lockedOrder,
+                'amountInKopecks' => $amountInKopecks,
             ];
         });
 
@@ -199,6 +211,8 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                     $paymentUrl
                     && $transaction->gateway_transaction_id
                 ) {
+                    $this->assertInitAmountMatches($gatewayResponse, $reservation['amountInKopecks']);
+
                     return [
                         'payment_url' => $paymentUrl,
                         'transaction_id' => $transaction->id,
@@ -214,8 +228,9 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
         }
 
         $payload = $this->buildCreatePaymentPayload(
-            $order,
-            (string) $transaction->gateway_order_id
+            $reservation['order'],
+            (string) $transaction->gateway_order_id,
+            $reservation['amountInKopecks']
         );
 
         $response = $this->sendRequest(
@@ -304,6 +319,9 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
             );
         }
 
+        // Preserve the provider ID for reconciliation even if the link cannot be issued.
+        $this->assertInitAmountMatches($data, $reservation['amountInKopecks']);
+
         return [
             'payment_url' => $result['payment_url'] ?? null,
             'transaction_id' => $transaction->id,
@@ -313,6 +331,13 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
         ];
     }
 
+    private function assertInitAmountMatches(array $response, int $amountInKopecks): void
+    {
+        if (array_key_exists('Amount', $response) && $response['Amount'] !== $amountInKopecks) {
+            throw new PaymentException('Payment amount mismatch');
+        }
+    }
+
     protected function getCreatePaymentEndpoint(): string
     {
         return $this->apiUrl.'/Init';
@@ -320,14 +345,18 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
 
     protected function buildCreatePaymentPayload(
         Order $order,
-        ?string $gatewayOrderId = null
-    ): array
-    {
+        ?string $gatewayOrderId = null,
+        ?int $amountInKopecks = null
+    ): array {
+        if (! $gatewayOrderId || $amountInKopecks === null || $amountInKopecks <= 0) {
+            throw new PaymentException('Payment reservation is required');
+        }
+
         $payload = [
             'TerminalKey' => $this->config['terminal_key'] ?? '',
-            'Amount' => (int) ($order->total_amount * 100),
+            'Amount' => $amountInKopecks,
             'Currency' => 643,
-            'OrderId' => $gatewayOrderId ?? (string) $order->id,
+            'OrderId' => $gatewayOrderId,
             'Description' => 'Заказ №'.$order->id,
             'SuccessURL' => route('api.v1.payments.callback', ['order' => $order->id]),
             'FailURL' => route('api.v1.payments.callback', ['order' => $order->id]),
