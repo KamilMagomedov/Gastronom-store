@@ -309,8 +309,12 @@ class TinkoffReconciliationService
             $before,
             $bankPaymentId
         ): Transaction {
-            // Re-read under a database lock. The webhook may
-            // have updated this transaction since CheckOrder.
+            // Lock the order before its payment, then revalidate the association below.
+            $order = Order::query()
+                ->whereKey($before->order_id)
+                ->lockForUpdate()
+                ->first();
+
             $current = Transaction::query()
                 ->whereKey($before->id)
                 ->lockForUpdate()
@@ -349,11 +353,6 @@ class TinkoffReconciliationService
                     'Bank payment ID mismatch'
                 );
             }
-
-            $order = Order::query()
-                ->whereKey($current->order_id)
-                ->lockForUpdate()
-                ->first();
 
             if (! $order) {
                 throw new PaymentException(

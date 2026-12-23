@@ -63,8 +63,10 @@ class PaymentService
             $transaction,
             $gatewayResponse
         ): Transaction {
+            $order = $transaction->order()->lockForUpdate()->firstOrFail();
             $currentTransaction = Transaction::query()
                 ->whereKey($transaction->getKey())
+                ->where('order_id', $order->getKey())
                 ->lockForUpdate()
                 ->firstOrFail();
 
@@ -108,11 +110,11 @@ class PaymentService
                     : ($gatewayResponse['message'] ?? 'Payment failed'),
             ]);
 
-            $currentTransaction->order()->update([
-                'payment_status' => $success
-                    ? PaymentStatus::PAID->value
-                    : PaymentStatus::FAILED->value,
-            ]);
+            if ($success) {
+                $order->update(['payment_status' => PaymentStatus::PAID->value]);
+            } else {
+                $order->applyPaymentFailure();
+            }
 
             return $currentTransaction->refresh();
         });

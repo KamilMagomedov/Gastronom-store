@@ -104,8 +104,10 @@ abstract class BaseAcquirerGateway implements PaymentGateway
     protected function markAsCompleted(Transaction $transaction): Transaction
     {
         return DB::transaction(function () use ($transaction): Transaction {
+            $order = $transaction->order()->lockForUpdate()->firstOrFail();
             $updated = Transaction::query()
                 ->whereKey($transaction->getKey())
+                ->where('order_id', $order->getKey())
                 ->whereIn('status', [
                     TransactionStatus::PENDING->value,
                     TransactionStatus::PROCESSING->value,
@@ -119,7 +121,7 @@ abstract class BaseAcquirerGateway implements PaymentGateway
                 return $transaction->refresh();
             }
 
-            $transaction->order->update([
+            $order->update([
                 'payment_status' => PaymentStatus::PAID->value,
             ]);
 
@@ -132,8 +134,10 @@ abstract class BaseAcquirerGateway implements PaymentGateway
         string $reason = 'Payment failed'
     ): Transaction {
         return DB::transaction(function () use ($transaction, $reason): Transaction {
+            $order = $transaction->order()->lockForUpdate()->firstOrFail();
             $updated = Transaction::query()
                 ->whereKey($transaction->getKey())
+                ->where('order_id', $order->getKey())
                 ->whereIn('status', [
                     TransactionStatus::PENDING->value,
                     TransactionStatus::PROCESSING->value,
@@ -148,9 +152,7 @@ abstract class BaseAcquirerGateway implements PaymentGateway
                 return $transaction->refresh();
             }
 
-            $transaction->order->update([
-                'payment_status' => PaymentStatus::FAILED->value,
-            ]);
+            $order->applyPaymentFailure();
 
             return $transaction->refresh();
         });

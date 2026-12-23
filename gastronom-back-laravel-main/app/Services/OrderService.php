@@ -225,14 +225,23 @@ class OrderService
                 );
             }
 
-            $hasActivePayment = $lockedOrder->transactions()
-                ->whereIn('status', [
-                    TransactionStatus::PENDING->value,
-                    TransactionStatus::PROCESSING->value,
-                ])
-                ->exists();
+            $blockingStatuses = [TransactionStatus::PENDING, TransactionStatus::PROCESSING];
+            if ($lockedOrder->payment_status !== PaymentStatus::REFUNDED->value) {
+                $blockingStatuses[] = TransactionStatus::COMPLETED;
+            }
 
-            if ($hasActivePayment) {
+            $blockingPayment = $lockedOrder->transactions()
+                ->whereIn('status', $blockingStatuses)
+                ->lockForUpdate()
+                ->first(['status']);
+
+            if ($blockingPayment?->status === TransactionStatus::COMPLETED) {
+                throw new InvalidOrderStatusException(
+                    'Paid orders require a confirmed refund before cancellation.'
+                );
+            }
+
+            if ($blockingPayment) {
                 throw new InvalidOrderStatusException(
                     'Order cannot be cancelled while payment is in progress.'
                 );

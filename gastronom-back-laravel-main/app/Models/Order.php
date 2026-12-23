@@ -3,16 +3,30 @@
 namespace App\Models;
 
 use App\Enums\OrderStatus;
+use App\Enums\PaymentMethod as PaymentMethodType;
 use App\Enums\PaymentStatus;
+use App\Enums\TransactionStatus;
+use DomainException;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
+use function Illuminate\Support\enum_value;
+
 class Order extends Model
 {
     /** @use HasFactory<\Database\Factories\OrderFactory> */
     use HasFactory;
+
+    private const FINANCIAL_FIELDS = ['subtotal', 'shipping_amount', 'delivery_cost', 'total_amount'];
+
+    private const SETTLED_STATUSES = [
+        PaymentStatus::PAID->value,
+        PaymentStatus::PARTIALLY_REFUNDED->value,
+        PaymentStatus::REFUNDED->value,
+    ];
 
     protected $fillable = [
         'customer_id',
@@ -63,14 +77,108 @@ class Order extends Model
             }
         });
 
-        static::saved(function (Order $order) {
-            // Payment confirmation must preserve the amount verified by the bank.
-            if ($order->wasChanged('payment_status') && $order->payment_status === PaymentStatus::PAID->value) {
-                return;
+        static::saved(function (Order $order): void {
+            if ($order->isDirty(self::FINANCIAL_FIELDS)) {
+                $order->recalculateTotals();
             }
-
-            $order->recalculateTotals();
         });
+    }
+
+    public function save(array $options = []): bool
+    {
+        return $this->getConnection()->transaction(fn (): bool => parent::save($options));
+    }
+
+    /** Check the final write set after saving/updating observers, including quiet saves. */
+    protected function getDirtyForUpdate(): array
+    {
+        $dirty = parent::getDirtyForUpdate();
+        $this->assertFinancialChangesAllowed($dirty);
+
+        return $dirty;
+    }
+
+    protected function incrementOrDecrement($column, $amount, $extra, $method): int|bool
+    {
+        if (! $this->exists) {
+            return parent::incrementOrDecrement($column, $amount, $extra, $method);
+        }
+
+        return $this->getConnection()->transaction(function () use ($column, $amount, $extra, $method): int|bool {
+            $this->assertFinancialChangesAllowed([$column => $amount] + $extra);
+
+            return parent::incrementOrDecrement($column, $amount, $extra, $method);
+        });
+    }
+
+    private function assertFinancialChangesAllowed(array $changes): void
+    {
+        $changesTotals = array_intersect(self::FINANCIAL_FIELDS, array_keys($changes)) !== [];
+        $settling = in_array(enum_value($changes['payment_status'] ?? null), self::SETTLED_STATUSES, true);
+        $resetting = array_key_exists('payment_status', $changes) && ! $settling;
+
+        if (! $changesTotals && ! $resetting) {
+            return;
+        }
+
+        $current = $this->lockCurrentOrder();
+        if ($resetting && $current->hasSettledPayment()) {
+            throw new DomainException('A settled payment cannot be reset.');
+        }
+
+        if ($changesTotals && ($settling || $current->totalsAreLocked())) {
+            throw new DomainException('Order totals are locked by a payment.');
+        }
+    }
+
+    private function lockCurrentOrder(): self
+    {
+        return $this->newQuery()->lockForUpdate()->findOrFail($this->getKeyForSaveQuery());
+    }
+
+    private function totalsAreLocked(): bool
+    {
+        return $this->hasSettledPayment() || $this->hasActiveBankPayment();
+    }
+
+    private function hasSettledPayment(): bool
+    {
+        if (in_array($this->payment_status, self::SETTLED_STATUSES, true)) {
+            return true;
+        }
+
+        // Lock the order first, then read current payments even inside a repeatable-read transaction.
+        return $this->transactions()
+            ->whereIn('status', [TransactionStatus::COMPLETED, TransactionStatus::REFUNDED])
+            ->lockForUpdate()
+            ->first(['id']) !== null;
+    }
+
+    private function hasActiveBankPayment(): bool
+    {
+        return $this->transactions()
+            ->whereIn('status', [TransactionStatus::PROCESSING, TransactionStatus::PENDING])
+            ->where(function (Builder $query): void {
+                $query->whereNotNull('gateway')
+                    ->orWhere('payment_method', '!=', PaymentMethodType::CASH)
+                    ->orWhereNull('payment_method');
+            })
+            ->lockForUpdate()
+            ->first(['id']) !== null;
+    }
+
+    /** Called after marking the attempt failed, with this order locked in the same transaction. */
+    public function applyPaymentFailure(): void
+    {
+        if ($this->hasSettledPayment()) {
+            return;
+        }
+
+        $this->update([
+            'payment_status' => $this->hasActiveBankPayment()
+                ? PaymentStatus::PENDING->value
+                : PaymentStatus::FAILED->value,
+        ]);
     }
 
     public function transactions(): HasMany
@@ -125,13 +233,28 @@ class Order extends Model
 
     public function recalculateTotals(): void
     {
-        $subtotal = $this->orderItems()->sum('total_price');
-        $shippingAmount = $this->shipping_amount ?? 0;
-        $deliveryCost = $this->delivery_cost ?? 0;
+        if (! $this->exists) {
+            return;
+        }
 
-        $this->updateQuietly([
-            'subtotal' => $subtotal,
-            'total_amount' => $subtotal + $shippingAmount + $deliveryCost,
-        ]);
+        $this->getConnection()->transaction(function (): void {
+            $current = $this->lockCurrentOrder();
+            if ($current->totalsAreLocked()) {
+                return;
+            }
+
+            $subtotal = $current->orderItems()->sum('total_price');
+            $current->fill([
+                'subtotal' => $subtotal,
+                'total_amount' => $subtotal + $current->shipping_amount + $current->delivery_cost,
+            ]);
+
+            $totals = ['subtotal', 'total_amount'];
+            if ($current->isDirty($totals)) {
+                $current->newQuery()->whereKey($current->getKey())->update($current->only($totals));
+            }
+
+            $this->fill($current->only(self::FINANCIAL_FIELDS))->syncOriginalAttributes(self::FINANCIAL_FIELDS);
+        });
     }
 }
