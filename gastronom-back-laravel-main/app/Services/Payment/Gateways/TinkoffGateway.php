@@ -2,15 +2,15 @@
 
 namespace App\Services\Payment\Gateways;
 
-use App\Enums\Currency;
+use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
 use App\Enums\TransactionStatus;
-use App\Enums\OrderStatus;
 use App\Models\Order;
 use App\Models\Transaction;
 use App\Services\Payment\Contracts\PaymentGateway;
 use App\Services\Payment\Exceptions\PaymentException;
 use App\Services\Payment\RubleAmountConverter;
+use App\Services\Payment\TinkoffPaymentLink;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -151,9 +151,7 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                 );
             }
 
-            $existingTransaction = Transaction::query()
-                ->where('order_id', $lockedOrder->id)
-                ->where('gateway', $this->getGatewayName())
+            $existingTransaction = TinkoffPaymentLink::attemptsFor($lockedOrder)
                 ->whereIn('status', [
                     TransactionStatus::PENDING->value,
                     TransactionStatus::PROCESSING->value,
@@ -183,10 +181,7 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                 'gateway_response' => null,
             ])->refresh();
 
-            $amountInKopecks = RubleAmountConverter::toKopecks($transaction->amount);
-            if ($transaction->currency !== Currency::RUB || $amountInKopecks !== $orderAmount) {
-                throw new PaymentException('Payment amount mismatch');
-            }
+            $amountInKopecks = TinkoffPaymentLink::validatedAmount($transaction, $orderAmount);
 
             return [
                 'transaction' => $transaction,
@@ -201,18 +196,13 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
 
         if (! $reservation['created']) {
             if ($transaction->status === TransactionStatus::PENDING) {
-                $gatewayResponse = $transaction->gateway_response ?? [];
+                $paymentUrl = TinkoffPaymentLink::fromResponse(
+                    $transaction->gateway_response,
+                    $transaction->gateway_transaction_id,
+                    $reservation['amountInKopecks']
+                );
 
-                $paymentUrl = $gatewayResponse['PaymentURL']
-                    ?? $gatewayResponse['paymentURL']
-                    ?? null;
-
-                if (
-                    $paymentUrl
-                    && $transaction->gateway_transaction_id
-                ) {
-                    $this->assertInitAmountMatches($gatewayResponse, $reservation['amountInKopecks']);
-
+                if ($paymentUrl !== null) {
                     return [
                         'payment_url' => $paymentUrl,
                         'transaction_id' => $transaction->id,
@@ -320,22 +310,15 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
         }
 
         // Preserve the provider ID for reconciliation even if the link cannot be issued.
-        $this->assertInitAmountMatches($data, $reservation['amountInKopecks']);
+        $paymentUrl = TinkoffPaymentLink::fromResponse($data, $gatewayTransactionId, $reservation['amountInKopecks']);
 
         return [
-            'payment_url' => $result['payment_url'] ?? null,
+            'payment_url' => $paymentUrl,
             'transaction_id' => $transaction->id,
             'gateway_transaction_id' => $gatewayTransactionId,
             'payment_method_type' => $result['payment_method_type']
                 ?? 'bank_card',
         ];
-    }
-
-    private function assertInitAmountMatches(array $response, int $amountInKopecks): void
-    {
-        if (array_key_exists('Amount', $response) && $response['Amount'] !== $amountInKopecks) {
-            throw new PaymentException('Payment amount mismatch');
-        }
     }
 
     protected function getCreatePaymentEndpoint(): string

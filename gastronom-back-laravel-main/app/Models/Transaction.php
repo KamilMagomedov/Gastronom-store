@@ -39,6 +39,18 @@ class Transaction extends Model
         'gateway' => 'string',
     ];
 
+    /** Keep a rejected T-Bank Amount such as 1999.0 distinct from integer 1999 on reload. */
+    protected function getJsonCastFlags($key): int
+    {
+        $flags = parent::getJsonCastFlags($key);
+
+        if ($key === 'gateway_response' && $this->gateway === 'tinkoff') {
+            $flags |= JSON_PRESERVE_ZERO_FRACTION;
+        }
+
+        return $flags;
+    }
+
     public function order(): BelongsTo
     {
         return $this->belongsTo(Order::class);

@@ -2,10 +2,11 @@
 
 namespace App\Services\Payment;
 
-use App\Enums\TransactionStatus;
 use App\Enums\OrderStatus;
 use App\Enums\PaymentStatus;
+use App\Enums\TransactionStatus;
 use App\Models\Order;
+use App\Services\Payment\Exceptions\PaymentException;
 
 class OrderPaymentStateReader
 {
@@ -69,19 +70,38 @@ class OrderPaymentStateReader
             ];
         }
 
-        $transaction = $order->transactions()
-            ->where('gateway', $gatewayCode)
-            ->latest('id')
-            ->first();
+        $attempts = $gatewayCode === 'tinkoff'
+            ? TinkoffPaymentLink::attemptsFor($order)
+            : $order->transactions()->where('gateway', $gatewayCode);
+        $transaction = $attempts->latest('id')->first();
 
-        if (
-            $transaction
-            && $transaction->status
-                === TransactionStatus::PROCESSING
-        ) {
+        // A case-insensitive SQL match must not route a T-Bank link through another reader.
+        if ($transaction?->status === TransactionStatus::PROCESSING
+            || ($transaction?->gateway === 'tinkoff' && $gatewayCode !== 'tinkoff')) {
             return [
                 'status' => 'unknown',
                 'payment_url' => null,
+            ];
+        }
+
+        if ($gatewayCode === 'tinkoff' && $transaction?->status === TransactionStatus::PENDING) {
+            try {
+                $amount = TinkoffPaymentLink::validatedAmount(
+                    $transaction,
+                    RubleAmountConverter::toKopecks($order->total_amount)
+                );
+                $url = TinkoffPaymentLink::fromResponse(
+                    $transaction->gateway_response,
+                    $transaction->gateway_transaction_id,
+                    $amount
+                );
+            } catch (PaymentException) {
+                $url = null;
+            }
+
+            return [
+                'status' => $url === null ? 'unknown' : 'ready',
+                'payment_url' => $url,
             ];
         }
 
