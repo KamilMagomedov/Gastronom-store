@@ -6,6 +6,7 @@ use App\Events\CustomerCreated;
 use App\Notifications\SendOTPVerificationNotification;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Support\Facades\Log;
 
 class SendCustomerOTPVerificationListener implements ShouldQueue
 {
@@ -20,10 +21,9 @@ class SendCustomerOTPVerificationListener implements ShouldQueue
 
     public function failed(CustomerCreated $event, \Throwable $exception): void
     {
-        \Log::error('Failed to send OTP', [
+        Log::error('Failed to send OTP', [
             'customer_id' => $event->customer->id,
-            'token' => $event->token,
-            'error' => $exception->getMessage(),
+            'exception_class' => $exception::class,
         ]);
     }
 }

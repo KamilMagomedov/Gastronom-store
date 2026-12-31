@@ -36,7 +36,7 @@ class SendOTPVerificationNotification extends Notification implements ShouldQueu
     {
         Log::error('Send to customer OTP notification failed', [
             'customer_id' => $this->customerId,
-            'token' => $this->token,
+            'exception_class' => $exception::class,
         ]);
     }
 }
