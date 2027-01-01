@@ -44,6 +44,23 @@ class TinkoffPaymentLinkTest extends TestCase
         $this->method = PaymentMethod::factory()->sbp()->create();
     }
 
+    public function test_order_show_does_not_expose_a_link_for_a_different_bank_payment_id(): void
+    {
+        Http::fake([]);
+        $order = $this->order();
+        $transaction = $this->pending($order, [
+            'Amount' => 1999, 'Currency' => 643, 'OrderId' => 'attempt-123',
+            'TerminalKey' => 'test-terminal', 'PaymentId' => '456',
+            'PaymentURL' => 'https://example.test/checkout/456',
+        ]);
+
+        $response = $this->getJson(route('api.v1.orders.show', $order));
+        $response->assertOk()->assertJsonPath('data.payment_url', null);
+        $this->assertHidden($response);
+        $this->assertUnchanged($order, $transaction);
+        Http::assertNothingSent();
+    }
+
     public function test_reader_refuses_a_link_when_only_the_bank_amount_differs(): void
     {
         Http::fake();
@@ -117,6 +134,10 @@ class TinkoffPaymentLinkTest extends TestCase
     public static function safeResponses(): array
     {
         return [
+            'consistent ids with different JSON types' => [[
+                'PaymentId' => 123, 'paymentId' => '123', 'OrderId' => 'attempt-123',
+                'TerminalKey' => 'test-terminal', 'Amount' => 1999, 'Currency' => '643',
+            ]],
             'exact kopecks' => [['Amount' => 1999, 'Currency' => 643, 'PaymentURL' => self::LINK]],
             'legacy response without Amount' => [['paymentURL' => self::LINK]],
         ];
@@ -142,6 +163,18 @@ class TinkoffPaymentLinkTest extends TestCase
     public static function unsafeResponses(): array
     {
         return [
+            'foreign bank payment id' => [['PaymentId' => '456'], []],
+            'foreign lower case payment id' => [['paymentId' => 456], []],
+            'significant leading zeros' => [['PaymentId' => '00123'], []],
+            'conflicting id aliases' => [['PaymentId' => '123', 'paymentId' => '456'], []],
+            'null payment id is not missing' => [['PaymentId' => null, 'paymentId' => '123'], []],
+            'floating point payment id' => [['PaymentId' => 123.0], []],
+            'floating point payment id alias' => [['paymentId' => 123.0], []],
+            'floating point order id' => [['OrderId' => 456.0], ['gateway_order_id' => '456']],
+            'foreign attempt' => [['OrderId' => 'attempt-456'], []],
+            'foreign terminal' => [['TerminalKey' => 'other-terminal'], []],
+            'explicit null terminal' => [['TerminalKey' => null], []],
+            'cash attempt' => [[], ['payment_method' => 'cash']],
             'smaller amount' => [['Amount' => 1998], []],
             'larger amount' => [['Amount' => 2000], []],
             'numeric string' => [['Amount' => '1999'], []],
@@ -175,6 +208,72 @@ class TinkoffPaymentLinkTest extends TestCase
 
         $this->assertUnchanged($order, $transaction);
         Http::assertNothingSent();
+    }
+
+    public function test_matching_legacy_numeric_order_id_and_lowercase_payment_id_are_accepted(): void
+    {
+        Http::fake([]);
+        $order = $this->order();
+        $attempt = $this->pending($order, [
+            'OrderId' => $order->id, 'paymentId' => 123,
+        ], ['gateway_order_id' => null]);
+        $this->getJson(route('api.v1.orders.show', $order))->assertOk()->assertJsonPath('data.payment_url', self::LINK);
+        $this->postJson(route('api.v1.payments.initiate', $order))->assertOk()->assertJsonPath('data.payment_url', self::LINK);
+        $this->assertUnchanged($order, $attempt);
+        Http::assertNothingSent();
+    }
+
+    public function test_foreign_customer_cannot_supply_a_pending_link(): void
+    {
+        Http::fake([]);
+        $order = $this->order();
+        $attempt = $this->pending($order, ['PaymentId' => '123'], ['customer_id' => Customer::factory()->create()->id]);
+
+        $this->assertHidden($this->getJson(route('api.v1.orders.show', $order)));
+        $this->postJson(route('api.v1.payments.initiate', $order))->assertUnprocessable()->assertDontSee('example.test');
+        $this->assertUnchanged($order, $attempt);
+        Http::assertNothingSent();
+    }
+
+    public function test_reinitiating_a_foreign_link_never_returns_it_or_replaces_the_attempt(): void
+    {
+        Http::fake([]);
+        $order = $this->order();
+        $attempt = $this->pending($order, ['PaymentId' => '456', 'Amount' => 1999]);
+
+        for ($i = 0; $i < 2; $i++) {
+            $this->postJson(route('api.v1.payments.initiate', $order))
+                ->assertUnprocessable()->assertDontSee('example.test');
+            $this->assertUnchanged($order, $attempt);
+        }
+        Http::assertNothingSent();
+    }
+
+    public static function conflictingInitResponses(): iterable
+    {
+        yield 'different order' => [['OrderId' => 'another-attempt']];
+        yield 'different terminal' => [['TerminalKey' => 'another-terminal']];
+        yield 'conflicting aliases' => [['paymentId' => '456']];
+    }
+
+    #[DataProvider('conflictingInitResponses')]
+    public function test_new_init_with_conflicting_identity_never_binds_a_foreign_id(array $changes): void
+    {
+        Http::fake([self::API.'/Init' => Http::response($changes + [
+            'Success' => true, 'PaymentId' => '123', 'Amount' => 1999, 'PaymentURL' => self::LINK,
+        ])]);
+        $order = $this->order();
+        $url = route('api.v1.payments.initiate', $order);
+        $this->postJson($url)->assertUnprocessable()->assertDontSee('example.test');
+        $attempt = $order->transactions()->sole();
+        $this->assertSame('processing', $attempt->status->value);
+        $this->assertSame(Http::recorded()->sole()[0]['OrderId'], $attempt->gateway_order_id);
+        $this->assertNull($attempt->gateway_transaction_id);
+        $this->assertNull($attempt->gateway_response);
+        $this->assertHidden($this->getJson(route('api.v1.orders.show', $order)));
+        $this->postJson($url)->assertUnprocessable()->assertDontSee('example.test');
+        $this->assertUnchanged($order, $attempt);
+        Http::assertSentCount(1);
     }
 
     public function test_checkout_and_other_order_endpoints_do_not_expose_a_rejected_init_link(): void

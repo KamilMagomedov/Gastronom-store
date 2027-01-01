@@ -1512,6 +1512,7 @@ class OrderControllerTest extends TestCase
             'amount' => $order->total_amount,
             'currency' => 'RUB',
             'gateway' => 'tinkoff',
+            'payment_method' => 'card',
             'gateway_order_id' => 'test-pending-123',
             'gateway_transaction_id' => 'bank-payment-123',
             'status' => TransactionStatus::PENDING,

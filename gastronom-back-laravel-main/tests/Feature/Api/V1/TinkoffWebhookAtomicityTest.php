@@ -94,6 +94,7 @@ class TinkoffWebhookAtomicityTest extends TestCase
 
     public static function finalEvents(): iterable
     {
+        yield 'confirmed with a stored Init' => [false, [], true];
         foreach ([false, true] as $legacy) {
             $prefix = $legacy ? 'legacy ' : 'reserved ';
             yield $prefix.'confirmed' => [$legacy, []];
@@ -102,10 +103,18 @@ class TinkoffWebhookAtomicityTest extends TestCase
     }
 
     #[DataProvider('finalEvents')]
-    public function test_exception_rolls_back_every_write_then_retry_is_idempotent(bool $legacy, array $event): void
+    public function test_exception_rolls_back_every_write_then_retry_is_idempotent(bool $legacy, array $event, bool $withInit = false): void
     {
         if ($legacy) {
             $event['OrderId'] = (string) $this->order->id;
+        } elseif ($withInit) {
+            $this->attempt([
+                'status' => 'pending', 'gateway_transaction_id' => '000123',
+                'gateway_response' => [
+                    'OrderId' => 'attempt-test', 'PaymentId' => '000123', 'TerminalKey' => 'fixture-terminal',
+                    'Amount' => 1999, 'Currency' => 643, 'PaymentURL' => 'https://example.test/pay',
+                ],
+            ]);
         } else {
             $this->attempt();
         }
@@ -378,12 +387,94 @@ class TinkoffWebhookAtomicityTest extends TestCase
         $this->assertSame($accepted, $this->snapshot());
     }
 
+    public static function disputedHistory(): iterable
+    {
+        foreach (['AUTHORIZED', 'CONFIRMED'] as $status) {
+            foreach ([
+                'order' => ['OrderId' => 'other-attempt'],
+                'terminal' => ['TerminalKey' => 'other-terminal'],
+                'aliases' => ['PaymentId' => '000123', 'paymentId' => '123'],
+                'null id' => ['PaymentId' => null, 'paymentId' => '000123'],
+                'amount' => ['Amount' => 1998],
+                'currency' => ['Currency' => 'EUR'],
+            ] as $case => $response) {
+                yield $status.' '.$case => [$status, $response, 'pending'];
+            }
+        }
+
+        yield 'paid replay with a foreign order' => ['CONFIRMED', ['OrderId' => 'other-attempt'], 'completed'];
+        yield 'paid replay with a foreign amount' => ['CONFIRMED', ['Amount' => 1998], 'completed'];
+        yield 'failed replay with a foreign terminal' => ['REJECTED', ['TerminalKey' => 'other-terminal'], 'failed'];
+        yield 'failed replay with a foreign currency' => ['REJECTED', ['Currency' => 'EUR'], 'failed'];
+    }
+
+    #[DataProvider('disputedHistory')]
+    public function test_history_conflict_prevents_binding_settlement_and_false_acknowledgement(
+        string $status, array $response, string $state
+    ): void {
+        if ($state !== 'pending') {
+            $this->order->update(['payment_status' => $state === 'completed' ? 'paid' : 'failed']);
+            $response['Status'] = $status;
+        }
+        $this->attempt([
+            'status' => $state, 'gateway_transaction_id' => $status === 'AUTHORIZED' ? null : '000123',
+            'gateway_response' => $response + ['PaymentId' => '000123', 'Amount' => 1999],
+        ]);
+        $before = $this->snapshot();
+        for ($i = 0; $i < 2; $i++) {
+            $this->sendWebhook([
+                'Status' => $status, 'Success' => $status !== 'REJECTED', 'ErrorCode' => $status === 'REJECTED' ? '1' : '0',
+            ])->assertStatus(409)->assertContent('ERROR');
+            $this->assertSame($before, $this->snapshot());
+        }
+    }
+
+    public function test_signed_notification_cannot_store_a_conflicting_payment_id_alias(): void
+    {
+        $this->attempt();
+        // The lowercase alias follows TerminalKey in this fixture's signing order.
+        $token = hash('sha256', '19990attempt-testfixture-password000123CONFIRMEDtruefixture-terminal456');
+        $before = $this->snapshot();
+        $this->sendWebhook(['paymentId' => '456', 'Token' => $token])->assertStatus(409)->assertContent('ERROR');
+        $this->assertSame($before, $this->snapshot());
+    }
+
+    public static function compatibleHistory(): iterable
+    {
+        yield 'legacy without optional identity' => [['PaymentURL' => 'https://example.test/pay'], []];
+        yield 'compatible aliases and a string notification amount' => [[
+            'PaymentId' => '000123', 'paymentId' => '000123', 'TerminalKey' => 'fixture-terminal',
+            'OrderId' => 'attempt-test', 'Amount' => 1999, 'Currency' => 'RUB',
+        ], ['Amount' => '1999']];
+        yield 'decline replay' => [['paymentId' => '000123'], [
+            'Status' => 'REJECTED', 'Success' => false, 'ErrorCode' => '1', 'Amount' => '1999',
+        ]];
+    }
+
+    #[DataProvider('compatibleHistory')]
+    public function test_compatible_init_and_repeated_notifications_are_idempotent(array $response, array $event): void
+    {
+        $this->attempt([
+            'status' => 'pending', 'gateway_transaction_id' => '000123', 'gateway_response' => $response,
+        ]);
+        $before = $this->snapshot();
+        $this->sendWebhook(['Status' => 'AUTHORIZED'])->assertOk()->assertContent('OK');
+        $this->assertSame($before, $this->snapshot());
+        $this->sendWebhook($event)->assertOk()->assertContent('OK');
+        $after = $this->snapshot();
+        $this->assertSame(isset($event['Status']) ? 'failed' : 'paid', $after[0]['payment_status']);
+        $this->assertSame($event['Amount'] ?? 1999, $this->order->transactions()->sole()->gateway_response['Amount']);
+        $this->travel(1)->minute();
+        $this->sendWebhook($event)->assertOk()->assertContent('OK');
+        $this->assertSame($after, $this->snapshot());
+    }
+
     public function test_intermediate_event_cannot_erase_init_or_restore_a_rejected_link(): void
     {
         $this->attempt(['status' => 'pending', 'gateway_transaction_id' => '000123',
             'gateway_response' => ['PaymentId' => '000123', 'Amount' => 1999.0, 'PaymentURL' => 'https://example.test/pay']]);
         $before = $this->snapshot();
-        $this->sendWebhook(['Status' => 'AUTHORIZED'])->assertOk();
+        $this->sendWebhook(['Status' => 'AUTHORIZED'])->assertStatus(409)->assertContent('ERROR');
         $this->assertSame($before, $this->snapshot());
     }
 }

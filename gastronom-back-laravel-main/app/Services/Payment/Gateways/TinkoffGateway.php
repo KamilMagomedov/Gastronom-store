@@ -197,10 +197,10 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
 
         if (! $reservation['created']) {
             if ($transaction->status === TransactionStatus::PENDING) {
-                $paymentUrl = TinkoffPaymentLink::fromResponse(
-                    $transaction->gateway_response,
-                    $transaction->gateway_transaction_id,
-                    $reservation['amountInKopecks']
+                $paymentUrl = TinkoffPaymentLink::forAttempt(
+                    $reservation['order'],
+                    $transaction,
+                    $this->config['terminal_key']
                 );
 
                 if ($paymentUrl !== null) {
@@ -248,27 +248,19 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
             throw new \RuntimeException('Payment creation failed');
         }
 
-        $result = $this->parseCreatePaymentResponse($data, $order);
+        $result = $this->parseCreatePaymentResponse($data, $reservation['order']);
+        $gatewayTransactionId = $result['gateway_transaction_id'];
 
-        $gatewayTransactionId = $result['gateway_transaction_id']
-            ?? $data['PaymentId']
-            ?? $data['paymentId']
-            ?? null;
-
-        if (
-            $gatewayTransactionId === null
-            || (string) $gatewayTransactionId === ''
-        ) {
+        if ($gatewayTransactionId === null) {
             throw new \RuntimeException(
                 'Payment provider response missing transaction id'
             );
         }
 
-        $gatewayTransactionId = (string) $gatewayTransactionId;
-
         try {
             $transaction = DB::transaction(
                 function () use (
+                    $reservation,
                     $transaction,
                     $gatewayTransactionId,
                     $data
@@ -287,6 +279,11 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                             'Tinkoff payment id mismatch'
                         );
                     }
+
+                    // Do not bind a foreign response. Keep the reservation for CheckOrder.
+                    TinkoffPaymentLink::assertIdentity(
+                        $reservation['order'], $currentTransaction, $this->config['terminal_key'], $gatewayTransactionId, $data
+                    );
 
                     if (
                         $currentTransaction->status
@@ -311,7 +308,7 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
         }
 
         // Preserve the provider ID for reconciliation even if the link cannot be issued.
-        $paymentUrl = TinkoffPaymentLink::fromResponse($data, $gatewayTransactionId, $reservation['amountInKopecks']);
+        $paymentUrl = TinkoffPaymentLink::forAttempt($reservation['order'], $transaction, $this->config['terminal_key'], $data);
 
         return [
             'payment_url' => $paymentUrl,
@@ -362,7 +359,7 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
     {
         return [
             'payment_url' => $response['PaymentURL'] ?? $response['paymentURL'] ?? null,
-            'gateway_transaction_id' => $response['PaymentId'] ?? $response['paymentId'] ?? null,
+            'gateway_transaction_id' => TinkoffPaymentLink::paymentId($response),
             'payment_method_type' => 'bank_card',
         ];
     }
@@ -415,8 +412,8 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
             throw new PaymentException('Invalid Tinkoff terminal key');
         }
 
-        $bankOrderId = $this->webhookIdentifier($payload['OrderId'] ?? null);
-        $paymentId = $this->webhookIdentifier($payload['PaymentId'] ?? null);
+        $bankOrderId = TinkoffPaymentLink::identifier($payload['OrderId'] ?? null);
+        $paymentId = TinkoffPaymentLink::identifier($payload['PaymentId'] ?? null);
         $amount = $payload['Amount'] ?? null;
         $status = $payload['Status'] ?? null;
         if ((! is_int($amount) && ! is_string($amount))
@@ -445,7 +442,7 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
         $orderId = $candidate?->order_id ?? (int) $bankOrderId;
         $attemptId = $candidate?->id;
 
-        return DB::transaction(function () use ($orderId, $attemptId, $bankOrderId, $paymentId, $amount, $payload): Transaction {
+        return DB::transaction(function () use ($orderId, $attemptId, $bankOrderId, $paymentId, $amount, $payload, $expectedTerminalKey): Transaction {
             $order = Order::query()->lockForUpdate()->find($orderId);
             if (! $order) {
                 throw new PaymentException('Tinkoff order not found');
@@ -472,6 +469,16 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
                 $this->validateWebhookAttempt($order, $attempt, $bankOrderId, $paymentId, $expected);
             }
 
+            // Check the signed aliases and stored history before binding an ID or accepting a replay.
+            try {
+                TinkoffPaymentLink::paymentId($payload);
+                if ($attempt) {
+                    TinkoffPaymentLink::validatedResponse($order, $attempt, $expectedTerminalKey, $paymentId);
+                }
+            } catch (PaymentException) {
+                throw new WebhookConflictException($order->id);
+            }
+
             $method = $order->paymentMethod()->sharedLock()->first();
             $gateway = $method?->acquirer_id
                 ? $method->acquirer()->sharedLock()->value('code')
@@ -482,15 +489,6 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
 
             return $this->applyWebhook($order, $attempt, $paymentId, $payload);
         });
-    }
-
-    private function webhookIdentifier(mixed $value): string
-    {
-        if ((! is_string($value) && ! is_int($value)) || ! $value || trim((string) $value) !== (string) $value) {
-            throw new PaymentException('Invalid Tinkoff webhook identifier');
-        }
-
-        return (string) $value;
     }
 
     private function validateWebhookAttempt(
@@ -511,22 +509,6 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
             || $attempt->getRawOriginal('currency') !== 'RUB'
             || RubleAmountConverter::toKopecks($attempt->amount) !== $expected) {
             throw new PaymentException('Tinkoff payment attempt mismatch');
-        }
-
-        $response = $attempt->gateway_response;
-        $storedId = $response['PaymentId'] ?? $response['paymentId'] ?? null;
-        if ($storedId !== null && ((! is_string($storedId) && ! is_int($storedId)) || (string) $storedId !== $paymentId)) {
-            throw new WebhookConflictException($order->id);
-        }
-    }
-
-    private function validateStoredInit(Order $order, Transaction $attempt, string $paymentId): void
-    {
-        try {
-            $amount = TinkoffPaymentLink::validatedAmount($attempt, RubleAmountConverter::toKopecks($order->total_amount));
-            TinkoffPaymentLink::fromResponse($attempt->gateway_response, $paymentId, $amount);
-        } catch (PaymentException) {
-            throw new WebhookConflictException($order->id);
         }
     }
 
@@ -582,10 +564,6 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
             ->whereIn('status', [TransactionStatus::COMPLETED, TransactionStatus::REFUNDED])
             ->lockForUpdate()->first(['id'])) {
             throw new WebhookConflictException($order->id);
-        }
-
-        if ($attempt && ! $intermediate) {
-            $this->validateStoredInit($order, $attempt, $paymentId);
         }
 
         // Only unambiguous legacy orders can arrive without a reserved attempt.

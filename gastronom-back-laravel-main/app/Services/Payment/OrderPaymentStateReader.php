@@ -86,14 +86,10 @@ class OrderPaymentStateReader
 
         if ($gatewayCode === 'tinkoff' && $transaction?->status === TransactionStatus::PENDING) {
             try {
-                $amount = TinkoffPaymentLink::validatedAmount(
+                $url = TinkoffPaymentLink::forAttempt(
+                    $order,
                     $transaction,
-                    RubleAmountConverter::toKopecks($order->total_amount)
-                );
-                $url = TinkoffPaymentLink::fromResponse(
-                    $transaction->gateway_response,
-                    $transaction->gateway_transaction_id,
-                    $amount
+                    config('services.tinkoff.terminal_key')
                 );
             } catch (PaymentException) {
                 $url = null;
