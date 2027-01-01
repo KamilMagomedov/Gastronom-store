@@ -9,6 +9,7 @@ use App\Models\Order;
 use App\Models\Transaction;
 use App\Services\Payment\Contracts\PaymentGateway;
 use App\Services\Payment\Exceptions\PaymentException;
+use App\Services\Payment\Exceptions\WebhookConflictException;
 use App\Services\Payment\RubleAmountConverter;
 use App\Services\Payment\TinkoffPaymentLink;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -388,7 +389,7 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
     public function handleWebhook(array $payload): Transaction
     {
         if (! $this->isValidNotificationToken($payload)) {
-            throw new \RuntimeException('Invalid Tinkoff webhook token');
+            throw new PaymentException('Invalid Tinkoff webhook token');
         }
 
         $terminalKey = $payload['TerminalKey'] ?? null;
@@ -400,128 +401,216 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
             || $expectedTerminalKey === ''
             || $terminalKey !== $expectedTerminalKey
         ) {
-            throw new \RuntimeException('Invalid Tinkoff terminal key');
+            throw new PaymentException('Invalid Tinkoff terminal key');
         }
 
-        $orderId = $payload['OrderId'] ?? null;
-        $paymentId = $payload['PaymentId'] ?? null;
-
-        if (! $orderId || ! $paymentId) {
-            throw new \RuntimeException(
-                'OrderId or PaymentId missing in Tinkoff webhook'
-            );
-        }
-
-        $transaction = Transaction::query()
-            ->where('gateway', $this->getGatewayName())
-            ->where('gateway_order_id', (string) $orderId)
-            ->first();
-
-        if ($transaction) {
-            $order = $transaction->order;
-
-            if (
-                $transaction->gateway_transaction_id !== null
-                && (string) $transaction->gateway_transaction_id !== (string) $paymentId
-            ) {
-                throw new \RuntimeException(
-                    'Tinkoff webhook payment id mismatch'
-                );
-            }
-        } else {
-            // Backward compatibility for payments created before gateway_order_id existed.
-            if (! ctype_digit((string) $orderId)) {
-                throw new \RuntimeException(
-                    'Tinkoff payment attempt not found'
-                );
-            }
-
-            $order = Order::findOrFail((int) $orderId);
-
-            $transaction = Transaction::query()
-                ->where('order_id', $order->id)
-                ->where('gateway_transaction_id', (string) $paymentId)
-                ->first();
-        }
-
+        $bankOrderId = $this->webhookIdentifier($payload['OrderId'] ?? null);
+        $paymentId = $this->webhookIdentifier($payload['PaymentId'] ?? null);
         $amount = $payload['Amount'] ?? null;
-
-        if (! is_numeric($amount)) {
-            throw new \RuntimeException(
-                'Amount missing in Tinkoff webhook'
-            );
+        $status = $payload['Status'] ?? null;
+        if ((! is_int($amount) && ! is_string($amount))
+            || (array_key_exists('Currency', $payload) && ! in_array($payload['Currency'], [643, '643', 'RUB'], true))
+            || ! is_string($status)
+            || (isset($payload['Message']) && ! is_string($payload['Message']))
+            || ($status === 'REJECTED' && ($payload['Success'] ?? null) !== false)
+            || ($status === 'CONFIRMED' && (($payload['Success'] ?? null) !== true
+                || ! in_array($payload['ErrorCode'] ?? null, ['0', 0], true)))) {
+            throw new PaymentException('Invalid Tinkoff notification');
         }
 
-        $expectedAmount = (int) round(
-            ((float) $order->total_amount) * 100
-        );
-
-        if ((int) $amount !== $expectedAmount) {
-            throw new \RuntimeException(
-                'Tinkoff webhook amount mismatch'
-            );
+        // This read only locates the candidate. Never write through a pre-lock instance.
+        $candidates = Transaction::query()
+            ->where('gateway_order_id', $bankOrderId)
+            ->orWhere('gateway_transaction_id', $paymentId)
+            ->get(['id', 'order_id']);
+        $candidate = $candidates->first();
+        if ($candidates->count() > 1) {
+            throw new WebhookConflictException($candidate->order_id);
+        }
+        if (! $candidate && (! ctype_digit($bankOrderId) || (string) (int) $bankOrderId !== $bankOrderId)) {
+            throw new PaymentException('Tinkoff payment attempt not found');
         }
 
-        $status = $payload['Status'] ?? '';
+        $orderId = $candidate?->order_id ?? (int) $bankOrderId;
+        $attemptId = $candidate?->id;
 
-        if (
-            $transaction
-            && $transaction->isCompleted()
-            && in_array(
-                $status,
-                ['CONFIRMED', 'REJECTED', 'REVERSED', 'CANCELED'],
-                true
-            )
-        ) {
-            return $transaction;
-        }
+        return DB::transaction(function () use ($orderId, $attemptId, $bankOrderId, $paymentId, $amount, $payload): Transaction {
+            $order = Order::query()->lockForUpdate()->find($orderId);
+            if (! $order) {
+                throw new PaymentException('Tinkoff order not found');
+            }
 
-        if (! $transaction) {
-            $transaction = Transaction::query()->createOrFirst(
-                [
-                    'order_id' => $order->id,
-                    'customer_id' => $order->customer_id,
-                    'gateway' => $this->getGatewayName(),
-                    'gateway_transaction_id' => (string) $paymentId,
-                ],
-                [
-                    'amount' => ((int) $amount) / 100,
-                    'currency' => 'RUB',
-                    'payment_method' => 'card',
-                    'status' => \App\Enums\TransactionStatus::PENDING,
-                    'gateway_response' => $payload,
-                ]
-            );
-        } else {
-            $transaction->update([
-                'gateway_transaction_id' => (string) $paymentId,
-                'gateway_response' => $payload,
-            ]);
-        }
+            $query = TinkoffPaymentLink::attemptsFor($order);
+            if ($attemptId !== null) {
+                $query->whereKey($attemptId);
+            } else {
+                $query->where('gateway_transaction_id', $paymentId);
+            }
+            $attempt = $query->lockForUpdate()->first();
+            if (! $attempt && ($attemptId !== null || $bankOrderId !== (string) $order->id
+                || $order->transactions()->lockForUpdate()->first(['id']))) {
+                throw new WebhookConflictException($order->id);
+            }
 
-        return $this->processWebhookEvent(
-            $transaction,
-            '',
-            $payload
-        );
+            $expected = RubleAmountConverter::toKopecks($order->total_amount);
+            if ((string) $amount !== (string) $expected) {
+                throw new PaymentException('Tinkoff webhook amount mismatch');
+            }
+
+            if ($attempt) {
+                $this->validateWebhookAttempt($order, $attempt, $bankOrderId, $paymentId, $expected);
+            }
+
+            $method = $order->paymentMethod()->sharedLock()->first();
+            $gateway = $method?->acquirer_id
+                ? $method->acquirer()->sharedLock()->value('code')
+                : $method?->acquirer_code;
+            if ($gateway !== $this->getGatewayName()) {
+                throw new PaymentException('Order does not belong to Tinkoff');
+            }
+
+            return $this->applyWebhook($order, $attempt, $paymentId, $payload);
+        });
     }
 
-    protected function processWebhookEvent($transaction, string $event, array $object): \App\Models\Transaction
+    private function webhookIdentifier(mixed $value): string
     {
-        $status = $object['Status'] ?? '';
+        if ((! is_string($value) && ! is_int($value)) || ! $value || trim((string) $value) !== (string) $value) {
+            throw new PaymentException('Invalid Tinkoff webhook identifier');
+        }
 
-        return match ($status) {
-            'CONFIRMED' => $this->markAsCompleted($transaction),
+        return (string) $value;
+    }
 
-            'REJECTED',
-            'REVERSED',
-            'CANCELED' => $this->markAsFailed(
-                $transaction,
-                $object['Message'] ?? 'Payment failed'
-            ),
+    private function validateWebhookAttempt(
+        Order $order,
+        Transaction $attempt,
+        string $bankOrderId,
+        string $paymentId,
+        int $expected,
+    ): void {
+        if ($attempt->gateway_transaction_id !== null && $attempt->gateway_transaction_id !== $paymentId) {
+            throw new PaymentException('Tinkoff webhook payment id mismatch');
+        }
 
-            default => $transaction,
-        };
+        if ($attempt->gateway !== $this->getGatewayName()
+            || ($attempt->gateway_order_id ?? (string) $order->id) !== $bankOrderId
+            || $attempt->customer_id !== $order->customer_id
+            || $attempt->getRawOriginal('payment_method') === 'cash'
+            || $attempt->getRawOriginal('currency') !== 'RUB'
+            || RubleAmountConverter::toKopecks($attempt->amount) !== $expected) {
+            throw new PaymentException('Tinkoff payment attempt mismatch');
+        }
+
+        $response = $attempt->gateway_response;
+        $storedId = $response['PaymentId'] ?? $response['paymentId'] ?? null;
+        if ($storedId !== null && ((! is_string($storedId) && ! is_int($storedId)) || (string) $storedId !== $paymentId)) {
+            throw new WebhookConflictException($order->id);
+        }
+    }
+
+    private function validateStoredInit(Order $order, Transaction $attempt, string $paymentId): void
+    {
+        try {
+            $amount = TinkoffPaymentLink::validatedAmount($attempt, RubleAmountConverter::toKopecks($order->total_amount));
+            TinkoffPaymentLink::fromResponse($attempt->gateway_response, $paymentId, $amount);
+        } catch (PaymentException) {
+            throw new WebhookConflictException($order->id);
+        }
+    }
+
+    /** The order and the matching attempt are locked until the caller commits. */
+    private function applyWebhook(
+        Order $order,
+        ?Transaction $attempt,
+        string $paymentId,
+        array $payload,
+    ): Transaction {
+        $status = $payload['Status'];
+        $confirmed = $status === 'CONFIRMED';
+        $declined = in_array($status, ['REJECTED', 'REVERSED', 'CANCELED'], true);
+        $intermediate = in_array($status, [
+            'NEW', 'FORM_SHOWED', 'AUTHORIZING', '3DS_CHECKING', '3DS_CHECKED',
+            'AUTHORIZED', 'CONFIRMING', 'AUTH_FAIL',
+        ], true);
+        if (! $confirmed && ! $declined && ! $intermediate) {
+            throw new WebhookConflictException($order->id);
+        }
+
+        if ($order->status === OrderStatus::REFUNDED->value || in_array($order->payment_status, [
+            PaymentStatus::REFUNDED->value, PaymentStatus::PARTIALLY_REFUNDED->value,
+        ], true)) {
+            throw new WebhookConflictException($order->id);
+        }
+
+        $paid = $order->payment_status === PaymentStatus::PAID->value;
+        if ($attempt && ! in_array($attempt->status, [TransactionStatus::PROCESSING, TransactionStatus::PENDING], true)) {
+            if ($attempt->gateway_transaction_id !== $paymentId) {
+                throw new WebhookConflictException($order->id);
+            }
+
+            $recordedStatus = $attempt->gateway_response['Status'] ?? null;
+            if ($attempt->isCompleted() && $paid && ! in_array($recordedStatus, [
+                'REJECTED', 'REVERSED', 'CANCELED', 'REFUNDED', 'PARTIAL_REFUNDED',
+            ], true)) {
+                return $attempt;
+            }
+            if ($attempt->isFailed() && $declined && $recordedStatus === $status
+                && ($paid || $order->payment_status === PaymentStatus::FAILED->value || $order->hasActiveBankPayment())) {
+                return $attempt;
+            }
+
+            throw new WebhookConflictException($order->id);
+        }
+
+        if ($paid && (! $attempt || ! $declined)) {
+            throw new WebhookConflictException($order->id);
+        }
+
+        if (! $declined && $order->transactions()
+            ->whereIn('status', [TransactionStatus::COMPLETED, TransactionStatus::REFUNDED])
+            ->lockForUpdate()->first(['id'])) {
+            throw new WebhookConflictException($order->id);
+        }
+
+        if ($attempt && ! $intermediate) {
+            $this->validateStoredInit($order, $attempt, $paymentId);
+        }
+
+        // Only unambiguous legacy orders can arrive without a reserved attempt.
+        $attempt ??= $order->transactions()->make([
+            'customer_id' => $order->customer_id,
+            'gateway' => $this->getGatewayName(),
+            'amount' => $order->total_amount,
+            'currency' => 'RUB',
+            'payment_method' => 'card',
+            'status' => TransactionStatus::PENDING,
+        ]);
+        $attempt->gateway_transaction_id = $paymentId;
+
+        if (! $intermediate) {
+            $attempt->gateway_response = $payload;
+            $attempt->status = $confirmed ? TransactionStatus::COMPLETED : TransactionStatus::FAILED;
+            $attempt->processed_at = now();
+            if ($declined) {
+                $attempt->notes = $payload['Message'] ?? 'Payment failed';
+            }
+        }
+
+        if ($attempt->isDirty() && ! $attempt->save()) {
+            throw new \RuntimeException('Payment attempt was not saved');
+        }
+
+        if (! $intermediate) {
+            $saved = $confirmed
+                ? $order->update(['payment_status' => PaymentStatus::PAID->value])
+                : $order->applyPaymentFailure();
+            if (! $saved) {
+                throw new \RuntimeException('Payment status was not saved');
+            }
+        }
+
+        return $attempt;
     }
 
     protected function authenticateRequest($http): void

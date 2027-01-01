@@ -322,6 +322,7 @@ class PaymentControllerTest extends TestCase
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
             'payment_method_id' => $paymentMethod->id,
+            'status' => 'pending',
             'payment_status' => 'pending',
         ]);
 
@@ -557,6 +558,7 @@ class PaymentControllerTest extends TestCase
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
             'payment_method_id' => $paymentMethod->id,
+            'status' => 'pending',
             'payment_status' => 'pending',
         ]);
 
@@ -654,6 +656,7 @@ class PaymentControllerTest extends TestCase
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
             'payment_method_id' => $paymentMethod->id,
+            'status' => 'pending',
             'payment_status' => 'pending',
         ]);
 
@@ -764,6 +767,7 @@ class PaymentControllerTest extends TestCase
             $order = Order::factory()->create([
                 'customer_id' => $customer->id,
                 'payment_method_id' => $paymentMethod->id,
+                'status' => 'pending',
                 'payment_status' => 'pending',
             ]);
 
@@ -838,6 +842,7 @@ class PaymentControllerTest extends TestCase
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
             'payment_method_id' => $paymentMethod->id,
+            'status' => 'pending',
             'payment_status' => 'pending',
         ]);
 

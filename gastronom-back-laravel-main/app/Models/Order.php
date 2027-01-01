@@ -154,7 +154,8 @@ class Order extends Model
             ->first(['id']) !== null;
     }
 
-    private function hasActiveBankPayment(): bool
+    /** Read after locking the order, including when validating a repeated decline. */
+    public function hasActiveBankPayment(): bool
     {
         return $this->transactions()
             ->whereIn('status', [TransactionStatus::PROCESSING, TransactionStatus::PENDING])
@@ -168,13 +169,13 @@ class Order extends Model
     }
 
     /** Called after marking the attempt failed, with this order locked in the same transaction. */
-    public function applyPaymentFailure(): void
+    public function applyPaymentFailure(): bool
     {
         if ($this->hasSettledPayment()) {
-            return;
+            return true;
         }
 
-        $this->update([
+        return $this->update([
             'payment_status' => $this->hasActiveBankPayment()
                 ? PaymentStatus::PENDING->value
                 : PaymentStatus::FAILED->value,

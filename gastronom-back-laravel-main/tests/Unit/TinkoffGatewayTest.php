@@ -6,6 +6,7 @@ use App\Enums\TransactionStatus;
 use App\Enums\OrderStatus;
 use App\Models\Customer;
 use App\Models\Order;
+use App\Models\PaymentMethod;
 use App\Models\Transaction;
 use App\Services\Payment\Gateways\TinkoffGateway;
 use App\Services\Payment\Exceptions\PaymentException;
@@ -32,6 +33,7 @@ class TinkoffGatewayTest extends TestCase
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
             'status' => \App\Enums\OrderStatus::PENDING->value,
+            'payment_method_id' => PaymentMethod::factory()->sbp()->create()->id,
             'payment_status' => 'pending',
         ]);
 
@@ -493,6 +495,8 @@ class TinkoffGatewayTest extends TestCase
 
         $order = Order::factory()->create([
             'customer_id' => $customer->id,
+            'status' => OrderStatus::PENDING->value,
+            'payment_method_id' => PaymentMethod::factory()->sbp()->create()->id,
             'payment_status' => 'pending',
         ]);
 

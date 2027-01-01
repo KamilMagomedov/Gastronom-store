@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\Order;
 use App\Services\Payment\Exceptions\PaymentException;
+use App\Services\Payment\Exceptions\WebhookConflictException;
 use App\Services\Payment\PaymentManager;
 use App\Support\ApiResponse;
 use Illuminate\Http\Request;
@@ -67,38 +68,24 @@ class PaymentController extends Controller
 
     public function webhook(Request $request, string $gateway)
     {
-        $payload = $request->all();
-
-        Log::info('Payment webhook received', [
-            'gateway' => $gateway,
-            'order_id' => $payload['OrderId'] ?? null,
-            'payment_id' => $payload['PaymentId'] ?? null,
-            'status' => $payload['Status'] ?? null,
-        ]);
-
         try {
             $paymentGateway = $this->paymentManager->resolve($gateway);
-
-            $paymentGateway->handleWebhook($payload);
+            $paymentGateway->handleWebhook($request->all());
 
             return response('OK', 200);
-        } catch (PaymentException|\RuntimeException $e) {
-            Log::warning('Payment webhook rejected', [
-                'gateway' => $gateway,
-                'order_id' => $payload['OrderId'] ?? null,
-                'payment_id' => $payload['PaymentId'] ?? null,
-                'status' => $payload['Status'] ?? null,
-                'error' => $e->getMessage(),
+        } catch (WebhookConflictException $e) {
+            Log::error('Payment webhook requires reconciliation', [
+                'order_id' => $e->orderId,
             ]);
+
+            return response('ERROR', 409);
+        } catch (PaymentException $e) {
+            Log::warning('Payment webhook rejected', ['exception_class' => $e::class]);
 
             return response('ERROR', 400);
         } catch (\Throwable $e) {
             Log::error('Payment webhook processing failed', [
-                'gateway' => $gateway,
-                'order_id' => $payload['OrderId'] ?? null,
-                'payment_id' => $payload['PaymentId'] ?? null,
-                'status' => $payload['Status'] ?? null,
-                'error' => $e->getMessage(),
+                'exception_class' => $e::class,
             ]);
 
             return response('ERROR', 500);
