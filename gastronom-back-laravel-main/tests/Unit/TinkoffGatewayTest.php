@@ -14,6 +14,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Http\Client\ConnectionException;
 use Tests\TestCase;
+use Tests\TinkoffWebhookFixture;
 
 class TinkoffGatewayTest extends TestCase
 {
@@ -60,18 +61,7 @@ class TinkoffGatewayTest extends TestCase
             ),
         ];
 
-        $tokenData = $webhookPayload;
-        $tokenData['Password'] = $config['secret_key'];
-
-        ksort($tokenData);
-
-        $webhookPayload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $webhookPayload['Token'] = TinkoffWebhookFixture::token($webhookPayload, $config['secret_key']);
 
         Http::fake([
             'https://securepay.tinkoff.ru/v2/Init' => function ($request) use (
@@ -83,19 +73,7 @@ class TinkoffGatewayTest extends TestCase
             ) {
                 $webhookPayload['OrderId'] = (string) $request['OrderId'];
 
-                $tokenData = $webhookPayload;
-                unset($tokenData['Token']);
-
-                $tokenData['Password'] = $config['secret_key'];
-                ksort($tokenData);
-
-                $webhookPayload['Token'] = hash(
-                    'sha256',
-                    implode('', array_map(
-                        static fn ($value) => (string) $value,
-                        $tokenData
-                    ))
-                );
+                $webhookPayload['Token'] = TinkoffWebhookFixture::token($webhookPayload, $config['secret_key']);
 
                 $gateway->handleWebhook($webhookPayload);
 
@@ -536,17 +514,7 @@ class TinkoffGatewayTest extends TestCase
             ),
         ];
 
-        $tokenData = $payload;
-        $tokenData['Password'] = $config['secret_key'];
-        ksort($tokenData);
-
-        $payload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, $config['secret_key']);
 
         $result = $gateway->handleWebhook($payload);
 
@@ -625,17 +593,7 @@ class TinkoffGatewayTest extends TestCase
             ),
         ];
 
-        $tokenData = $payload;
-        $tokenData['Password'] = $config['secret_key'];
-        ksort($tokenData);
-
-        $payload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, $config['secret_key']);
 
         try {
             $gateway->handleWebhook($payload);

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Order;
 use App\Services\Payment\Exceptions\PaymentException;
 use App\Services\Payment\Exceptions\WebhookConflictException;
+use App\Services\Payment\Gateways\TinkoffGateway;
 use App\Services\Payment\PaymentManager;
 use App\Support\ApiResponse;
 use Illuminate\Http\Request;
@@ -70,7 +71,10 @@ class PaymentController extends Controller
     {
         try {
             $paymentGateway = $this->paymentManager->resolve($gateway);
-            $paymentGateway->handleWebhook($request->all());
+            $payload = $paymentGateway instanceof TinkoffGateway
+                ? $this->tinkoffNotification($request)
+                : $request->all();
+            $paymentGateway->handleWebhook($payload);
 
             return response('OK', 200);
         } catch (WebhookConflictException $e) {
@@ -90,6 +94,17 @@ class PaymentController extends Controller
 
             return response('ERROR', 500);
         }
+    }
+
+    /** The bank signs the original JSON values, before input normalization or query merging. */
+    private function tinkoffNotification(Request $request): array
+    {
+        $payload = json_decode($request->getContent(), true);
+        if (! is_array($payload) || array_is_list($payload)) {
+            throw new PaymentException('Invalid Tinkoff notification body');
+        }
+
+        return $payload;
     }
 
     public function callback(Order $order, Request $request)

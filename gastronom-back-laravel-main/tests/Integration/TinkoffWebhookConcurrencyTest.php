@@ -16,6 +16,7 @@ use Monolog\Handler\TestHandler;
 use Monolog\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
+use Tests\TinkoffWebhookFixture;
 
 /** Two independent sessions on a disposable gastronom_b1_test. Fixtures must commit before the race. */
 class TinkoffWebhookConcurrencyTest extends TestCase
@@ -66,14 +67,13 @@ class TinkoffWebhookConcurrencyTest extends TestCase
 
     private function webhook(string $status = 'CONFIRMED', string $prefix = '8804'): TestResponse
     {
+        $success = in_array($status, ['AUTHORIZED', 'CONFIRMED'], true);
         $payload = [
             'TerminalKey' => 'fixture-terminal', 'OrderId' => $this->attempt->gateway_order_id,
-            'PaymentId' => $prefix.$this->order->id, 'Status' => $status, 'Success' => $status === 'CONFIRMED',
-            'ErrorCode' => $status === 'CONFIRMED' ? '0' : '1', 'Amount' => 1999,
+            'PaymentId' => $prefix.$this->order->id, 'Status' => $status, 'Success' => $success,
+            'ErrorCode' => $success ? '0' : '1', 'Amount' => 1999,
         ];
-        $fields = $payload + ['Password' => 'fixture-password'];
-        ksort($fields);
-        $payload['Token'] = hash('sha256', implode('', $fields));
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, 'fixture-password');
         $response = $this->postJson(route('api.payments.webhook', ['gateway' => 'tinkoff']), $payload);
         Http::assertNothingSent();
 
@@ -112,6 +112,7 @@ class TinkoffWebhookConcurrencyTest extends TestCase
     {
         return [
             'same confirmation' => ['CONFIRMED', 'CONFIRMED', '8804', true],
+            'late authorization' => ['CONFIRMED', 'AUTHORIZED', '8804', true],
             'late rejection' => ['CONFIRMED', 'REJECTED', '8804', true],
             'different id rejection' => ['CONFIRMED', 'REJECTED', '8805', false],
             'different id confirmation' => ['CONFIRMED', 'CONFIRMED', '8805', false],
@@ -149,6 +150,31 @@ class TinkoffWebhookConcurrencyTest extends TestCase
             $result->assertContent('ERROR');
         }
         $this->webhook($winner)->assertOk()->assertContent('OK');
+        $this->assertSame($committed, $this->snapshot());
+    }
+
+    public function test_confirmation_follows_authorization_committed_by_peer(): void
+    {
+        DB::transaction(function (): void {
+            $this->assertNull($this->attempt->fresh()->gateway_transaction_id);
+            DB::setDefaultConnection('peer');
+            try {
+                $this->webhook('AUTHORIZED')->assertOk()->assertContent('OK');
+                $this->assertSame('pending', Order::on('peer')->findOrFail($this->order->id)->payment_status);
+                $this->assertSame('8804'.$this->order->id, Transaction::on('peer')->findOrFail($this->attempt->id)->gateway_transaction_id);
+            } finally {
+                DB::setDefaultConnection('mysql');
+            }
+
+            $this->assertNull($this->attempt->fresh()->gateway_transaction_id);
+            $this->webhook()->assertOk()->assertContent('OK');
+        });
+
+        $committed = $this->snapshot();
+        $this->assertSame('paid', $committed[0]['payment_status']);
+        $this->assertSame('completed', $committed[1]['status']);
+        $this->assertSame('8804'.$this->order->id, $committed[1]['gateway_transaction_id']);
+        $this->webhook('AUTHORIZED')->assertOk()->assertContent('OK');
         $this->assertSame($committed, $this->snapshot());
     }
 

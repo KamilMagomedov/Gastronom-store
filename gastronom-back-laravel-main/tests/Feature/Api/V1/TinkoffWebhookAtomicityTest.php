@@ -19,6 +19,7 @@ use Monolog\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PostCondition;
 use Tests\TestCase;
+use Tests\TinkoffWebhookFixture;
 
 class TinkoffWebhookAtomicityTest extends TestCase
 {
@@ -65,9 +66,7 @@ class TinkoffWebhookAtomicityTest extends TestCase
             'PaymentId' => '000123', 'Amount' => 1999, 'Success' => true,
             'Status' => 'CONFIRMED', 'ErrorCode' => '0',
         ];
-        $fields = $payload + ['Password' => 'fixture-password'];
-        ksort($fields);
-        $payload['Token'] ??= hash('sha256', implode('', $fields));
+        $payload['Token'] ??= TinkoffWebhookFixture::token($payload, 'fixture-password');
 
         $response = $this->postJson(route('api.payments.webhook', ['gateway' => 'tinkoff']), $payload, options: JSON_PRESERVE_ZERO_FRACTION);
         Http::assertNothingSent();

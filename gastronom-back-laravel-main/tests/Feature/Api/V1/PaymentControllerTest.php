@@ -21,6 +21,7 @@ use Laravel\Sanctum\Sanctum;
 use Mockery;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
+use Tests\TinkoffWebhookFixture;
 
 class PaymentControllerTest extends TestCase
 {
@@ -262,9 +263,7 @@ class PaymentControllerTest extends TestCase
             'ErrorCode' => '0',
         ];
         if ($signingSecret !== null) {
-            $tokenData = $payload + ['Password' => $signingSecret];
-            ksort($tokenData);
-            $payload['Token'] = hash('sha256', implode('', $tokenData));
+            $payload['Token'] = TinkoffWebhookFixture::token($payload, $signingSecret);
         }
 
         $response = $this->postJson(route('api.payments.webhook', ['gateway' => 'tinkoff']), $payload);
@@ -342,18 +341,7 @@ class PaymentControllerTest extends TestCase
             'Amount' => (int) round(((float) $order->total_amount) * 100),
         ];
 
-        $tokenData = $payload;
-        $tokenData['Password'] = $acquirer->config['secret_key'];
-
-        ksort($tokenData);
-
-        $payload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, $acquirer->config['secret_key']);
 
         $response = $this->postJson(
             route('api.payments.webhook', ['gateway' => 'tinkoff']),
@@ -401,18 +389,7 @@ class PaymentControllerTest extends TestCase
             'Amount' => (int) round(((float) $order->total_amount) * 100) + 100,
         ];
 
-        $tokenData = $payload;
-        $tokenData['Password'] = $acquirer->config['secret_key'];
-
-        ksort($tokenData);
-
-        $payload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, $acquirer->config['secret_key']);
 
         $response = $this->postJson(
             route('api.payments.webhook', ['gateway' => 'tinkoff']),
@@ -457,18 +434,7 @@ class PaymentControllerTest extends TestCase
             'Amount' => (int) round(((float) $order->total_amount) * 100),
         ];
 
-        $tokenData = $payload;
-        $tokenData['Password'] = $acquirer->config['secret_key'];
-
-        ksort($tokenData);
-
-        $payload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, $acquirer->config['secret_key']);
 
         $response = $this->postJson(
             route('api.payments.webhook', ['gateway' => 'tinkoff']),
@@ -532,9 +498,7 @@ class PaymentControllerTest extends TestCase
             'ErrorCode' => '0',
             'Amount' => 100000,
         ];
-        $tokenData = $payload + ['Password' => config('services.tinkoff.secret_key')];
-        ksort($tokenData);
-        $payload['Token'] = hash('sha256', implode('', $tokenData));
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, config('services.tinkoff.secret_key'));
 
         $url = route('api.payments.webhook', ['gateway' => 'tinkoff']);
         $this->postJson($url, $payload)->assertOk()->assertContent('OK');
@@ -578,18 +542,7 @@ class PaymentControllerTest extends TestCase
             'Amount' => (int) round(((float) $order->total_amount) * 100),
         ];
 
-        $tokenData = $payload;
-        $tokenData['Password'] = $acquirer->config['secret_key'];
-
-        ksort($tokenData);
-
-        $payload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, $acquirer->config['secret_key']);
 
         Carbon::setTestNow('2026-09-21 20:00:00');
 
@@ -676,18 +629,7 @@ class PaymentControllerTest extends TestCase
             'Amount' => (int) round(((float) $order->total_amount) * 100),
         ];
 
-        $tokenData = $confirmedPayload;
-        $tokenData['Password'] = $acquirer->config['secret_key'];
-
-        ksort($tokenData);
-
-        $confirmedPayload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $confirmedPayload['Token'] = TinkoffWebhookFixture::token($confirmedPayload, $acquirer->config['secret_key']);
 
         $firstResponse = $this->postJson(
             route('api.payments.webhook', ['gateway' => 'tinkoff']),
@@ -706,18 +648,7 @@ class PaymentControllerTest extends TestCase
             'Amount' => (int) round(((float) $order->total_amount) * 100),
         ];
 
-        $tokenData = $rejectedPayload;
-        $tokenData['Password'] = $acquirer->config['secret_key'];
-
-        ksort($tokenData);
-
-        $rejectedPayload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $rejectedPayload['Token'] = TinkoffWebhookFixture::token($rejectedPayload, $acquirer->config['secret_key']);
 
         $secondResponse = $this->postJson(
             route('api.payments.webhook', ['gateway' => 'tinkoff']),
@@ -747,18 +678,7 @@ class PaymentControllerTest extends TestCase
         $this->configureTinkoffForTest($acquirer);
 
         $signPayload = function (array $payload) use ($acquirer): array {
-            $tokenData = $payload;
-            $tokenData['Password'] = $acquirer->config['secret_key'];
-
-            ksort($tokenData);
-
-            $payload['Token'] = hash(
-                'sha256',
-                implode('', array_map(
-                    static fn ($value) => (string) $value,
-                    $tokenData
-                ))
-            );
+            $payload['Token'] = TinkoffWebhookFixture::token($payload, $acquirer->config['secret_key']);
 
             return $payload;
         };
@@ -862,18 +782,7 @@ class PaymentControllerTest extends TestCase
             'Amount' => (int) round(((float) $order->total_amount) * 100),
         ];
 
-        $tokenData = $payload;
-        $tokenData['Password'] = $acquirer->config['secret_key'];
-
-        ksort($tokenData);
-
-        $payload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, $acquirer->config['secret_key']);
 
         $concurrentTransactionCreated = false;
 
@@ -1319,18 +1228,7 @@ class PaymentControllerTest extends TestCase
             ),
         ];
 
-        $tokenData = $payload;
-        $tokenData['Password'] = $acquirer->config['secret_key'];
-
-        ksort($tokenData);
-
-        $payload['Token'] = hash(
-            'sha256',
-            implode('', array_map(
-                static fn ($value) => (string) $value,
-                $tokenData
-            ))
-        );
+        $payload['Token'] = TinkoffWebhookFixture::token($payload, $acquirer->config['secret_key']);
 
         $response = $this->postJson(
             route('api.payments.webhook', ['gateway' => 'tinkoff']),

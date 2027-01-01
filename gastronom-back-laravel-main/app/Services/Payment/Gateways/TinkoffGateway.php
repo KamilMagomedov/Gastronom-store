@@ -377,13 +377,24 @@ class TinkoffGateway extends BaseAcquirerGateway implements PaymentGateway
 
         $receivedToken = $payload['Token'] ?? null;
 
-        if (! is_string($receivedToken) || $receivedToken === '') {
+        if (! is_string($receivedToken) || $receivedToken === ''
+            || array_key_exists('Password', $payload)
+            || (array_key_exists('Success', $payload) && ! is_bool($payload['Success']))) {
             return false;
         }
 
-        $expectedToken = $this->generateToken($payload);
+        // Sign a separate set of root values so the stored notification keeps its JSON types.
+        $fields = ['Password' => $secretKey];
+        foreach ($payload as $key => $value) {
+            if ($key === 'Token' || ! is_scalar($value)) {
+                continue;
+            }
 
-        return hash_equals($expectedToken, $receivedToken);
+            $fields[$key] = is_bool($value) ? ($value ? 'true' : 'false') : (string) $value;
+        }
+        ksort($fields, SORT_STRING);
+
+        return hash_equals(hash('sha256', implode('', $fields)), $receivedToken);
     }
 
     public function handleWebhook(array $payload): Transaction
