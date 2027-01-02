@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Enums\Currency;
 use App\Enums\PaymentMethod;
 use App\Enums\TransactionStatus;
+use App\Services\Payment\TinkoffNotificationDecoder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -38,6 +39,18 @@ class Transaction extends Model
         'payment_method' => PaymentMethod::class,
         'gateway' => 'string',
     ];
+
+    /** Keep the existing array interface without flattening nested JSON objects into lists. */
+    protected function getGatewayResponseAttribute(?string $value): mixed
+    {
+        $response = $this->fromJson($value);
+
+        if (($this->attributes['gateway'] ?? null) === 'tinkoff' && is_array($response)) {
+            return TinkoffNotificationDecoder::restoreStoredContainers($value, $response);
+        }
+
+        return $response;
+    }
 
     /** Keep a rejected T-Bank Amount such as 1999.0 distinct from integer 1999 on reload. */
     protected function getJsonCastFlags($key): int
